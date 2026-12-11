@@ -42,6 +42,9 @@ services:
       - HOST=0.0.0.0
       - PORT=8000
       - WEB_CONCURRENCY=${WEB_CONCURRENCY:-2}
+      - LLM_ADMISSION_BACKEND=${LLM_ADMISSION_BACKEND:-sqlite}
+      - LLM_ADMISSION_DB_PATH=/tmp/llm_admission.sqlite3
+      - REDIS_URL=${REDIS_URL:-}
       - SECRET_KEY=${SECRET_KEY}
       - ENABLE_DEVELOPMENT_AUTH=false
       - AUTH_MODE=${AUTH_MODE:-local}
@@ -67,6 +70,7 @@ services:
       - ${APPROVERS_CONFIG_HOST_PATH:-./authorized_approvers.json}:/etc/intranet-assistant/authorized_approvers.json:ro
     networks:
       - internal_app
+      - isolated_backend
       - egress_allowed
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -80,6 +84,18 @@ services:
     read_only: false
     tmpfs:
       - /tmp
+
+  redis:
+    profiles: ["redis"]
+    image: redis:7.4-alpine
+    pull_policy: never
+    container_name: intranet-redis
+    restart: unless-stopped
+    command: ["redis-server", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction", "--save", ""]
+    networks:
+      - internal_app
+    security_opt:
+      - no-new-privileges:true
 
   llm-service:
     profiles: ["mock-llm"]
@@ -128,6 +144,7 @@ networks:
   # "internal: true" blocks all default routing to the external internet.
   isolated_backend:
     driver: bridge
+    internal: true
     internal: true
 
 volumes:

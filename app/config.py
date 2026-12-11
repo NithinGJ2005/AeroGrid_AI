@@ -7,7 +7,7 @@ import sys
 from enum import Enum
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from pydantic import Field, SecretStr, field_validator, model_validator
@@ -90,6 +90,10 @@ class Settings(BaseSettings):
     llm_max_concurrent_generations: int = Field(default=2, ge=1, le=256)
     llm_max_queue_depth: int = Field(default=10, ge=0, le=10000)
     llm_max_queue_wait_seconds: int = Field(default=30, ge=0, le=600)
+    llm_admission_backend: Literal["local", "sqlite", "redis"] = "local"
+    llm_admission_db_path: Path | None = None
+    llm_admission_lease_ttl_seconds: int = Field(default=90, ge=10, le=1800)
+    redis_url: str | None = None
     llm_internal_only: bool = True
     llm_native_tool_calling: bool = False
     orchestration_max_iterations: int = Field(default=3, ge=1, le=10)
@@ -192,15 +196,18 @@ class Settings(BaseSettings):
                 raise ValueError("LLM_BASE_URL host must be listed in LLM_ALLOWED_HOSTS")
         if not self.llm_internal_only:
             raise ValueError("LLM_INTERNAL_ONLY must remain true")
-        if self.web_concurrency > self.llm_max_concurrent_generations:
+        if self.llm_admission_backend == "redis" and not self.redis_url:
+            raise ValueError("REDIS_URL is required when LLM_ADMISSION_BACKEND is redis")
+        if self.llm_admission_backend == "local" and self.web_concurrency > self.llm_max_concurrent_generations:
             raise ValueError(
                 f"Unsupported concurrency configuration: WEB_CONCURRENCY ({self.web_concurrency}) "
                 f"exceeds LLM_MAX_CONCURRENT_GENERATIONS ({self.llm_max_concurrent_generations}). "
                 f"Under process-isolated admission control, each worker process requires at least 1 "
                 f"active slot, which would silently multiply aggregate active generations to {self.web_concurrency}, "
                 f"exceeding the global hardware budget of {self.llm_max_concurrent_generations}. "
-                f"Either increase LLM_MAX_CONCURRENT_GENERATIONS to at least {self.web_concurrency} "
-                f"or reduce WEB_CONCURRENCY to at most {self.llm_max_concurrent_generations}."
+                f"Either increase LLM_MAX_CONCURRENT_GENERATIONS to at least {self.web_concurrency}, "
+                f"reduce WEB_CONCURRENCY to at most {self.llm_max_concurrent_generations}, "
+                f"or set LLM_ADMISSION_BACKEND to 'sqlite' or 'redis'."
             )
         return self
 

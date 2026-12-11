@@ -166,7 +166,10 @@ class BoundedAdmission:
                     self._handle_unclaimed_token()
             raise
 
-    def release(self, succeeded: bool, latency_seconds: float) -> None:
+    def release(
+        self, succeeded: bool, latency_seconds: float, lease_id: str | None = None
+    ) -> None:
+        del lease_id  # Unused for process-local admission
         with self._condition:
             self._in_flight -= 1
             self._total_latency_seconds += latency_seconds
@@ -228,23 +231,52 @@ class LocalLLMClient:
             self._client = client or httpx.Client(timeout=self._timeout)
             self._async_client = async_client or httpx.AsyncClient(timeout=self._timeout)
 
-        worker_concurrency = getattr(settings, "web_concurrency", 1) or 1
-        if worker_concurrency > settings.llm_max_concurrent_generations:
-            raise ValueError(
-                f"Unsupported concurrency configuration: worker concurrency ({worker_concurrency}) "
-                f"exceeds LLM_MAX_CONCURRENT_GENERATIONS ({settings.llm_max_concurrent_generations}). "
-                f"Under process-isolated admission control, each worker process requires at least 1 "
-                f"active slot, which would multiply aggregate active generations to {worker_concurrency}, "
-                f"silently exceeding the global hardware budget of {settings.llm_max_concurrent_generations}."
-            )
-        worker_max_concurrent = settings.llm_max_concurrent_generations // worker_concurrency
-        worker_queue_depth = max(1, settings.llm_max_queue_depth // worker_concurrency)
+        backend = getattr(settings, "llm_admission_backend", "local")
+        lease_ttl = getattr(settings, "llm_admission_lease_ttl_seconds", 90)
+        if backend == "sqlite":
+            from app.llm.admission import SharedSqliteAdmission
 
-        self._admission = BoundedAdmission(
-            worker_max_concurrent,
-            worker_queue_depth,
-            settings.llm_max_queue_wait_seconds,
-        )
+            default_db = (
+                ":memory:"
+                if str(getattr(settings, "auth_db_path", "")) == ":memory:"
+                else settings.auth_db_path.parent / "llm_admission.sqlite3"
+            )
+            db_path = getattr(settings, "llm_admission_db_path", None) or default_db
+            self._admission: Any = SharedSqliteAdmission(
+                db_path=db_path,
+                max_in_flight=settings.llm_max_concurrent_generations,
+                max_queue_depth=settings.llm_max_queue_depth,
+                max_wait_seconds=settings.llm_max_queue_wait_seconds,
+                lease_ttl_seconds=lease_ttl,
+            )
+        elif backend == "redis":
+            from app.llm.admission import RedisLeaseAdmission
+
+            self._admission = RedisLeaseAdmission(
+                redis_url=getattr(settings, "redis_url", None),
+                max_in_flight=settings.llm_max_concurrent_generations,
+                max_queue_depth=settings.llm_max_queue_depth,
+                max_wait_seconds=settings.llm_max_queue_wait_seconds,
+                lease_ttl_seconds=lease_ttl,
+            )
+        else:
+            worker_concurrency = getattr(settings, "web_concurrency", 1) or 1
+            if worker_concurrency > settings.llm_max_concurrent_generations:
+                raise ValueError(
+                    f"Unsupported concurrency configuration: worker concurrency ({worker_concurrency}) "
+                    f"exceeds LLM_MAX_CONCURRENT_GENERATIONS ({settings.llm_max_concurrent_generations}). "
+                    f"Under process-isolated admission control, each worker process requires at least 1 "
+                    f"active slot, which would multiply aggregate active generations to {worker_concurrency}, "
+                    f"silently exceeding the global hardware budget of {settings.llm_max_concurrent_generations}."
+                )
+            worker_max_concurrent = settings.llm_max_concurrent_generations // worker_concurrency
+            worker_queue_depth = max(1, settings.llm_max_queue_depth // worker_concurrency)
+
+            self._admission = BoundedAdmission(
+                worker_max_concurrent,
+                worker_queue_depth,
+                settings.llm_max_queue_wait_seconds,
+            )
 
     @staticmethod
     def _build_payload(
@@ -296,7 +328,7 @@ class LocalLLMClient:
         tools: list[dict[str, Any]] | None = None,
         tool_choice: str | None = None,
     ) -> GenerationResult:
-        self._admission.acquire()
+        lease_id = self._admission.acquire()
         started = time.monotonic()
         succeeded = False
         try:
@@ -324,7 +356,7 @@ class LocalLLMClient:
         except (httpx.HTTPError, KeyError, TypeError, ValueError) as error:
             raise InferenceUnavailable("Internal inference service is unavailable") from error
         finally:
-            self._admission.release(succeeded, time.monotonic() - started)
+            self._admission.release(succeeded, time.monotonic() - started, lease_id=lease_id)
 
     async def agenerate(
         self,
@@ -338,7 +370,7 @@ class LocalLLMClient:
                 return await anyio.to_thread.run_sync(self.generate, messages, tools, tool_choice)
             return await anyio.to_thread.run_sync(self.generate, messages)
 
-        await self._admission.acquire_async()
+        lease_id = await self._admission.acquire_async()
         started = time.monotonic()
         succeeded = False
         try:
@@ -376,7 +408,7 @@ class LocalLLMClient:
         except (httpx.HTTPError, KeyError, TypeError, ValueError) as error:
             raise InferenceUnavailable("Internal inference service is unavailable") from error
         finally:
-            self._admission.release(succeeded, time.monotonic() - started)
+            self._admission.release(succeeded, time.monotonic() - started, lease_id=lease_id)
 
     async def astream(
         self,
@@ -397,7 +429,7 @@ class LocalLLMClient:
                 yield result.content
             return
 
-        await self._admission.acquire_async()
+        lease_id = await self._admission.acquire_async()
         started = time.monotonic()
         succeeded = False
         emitted_any = False
@@ -448,7 +480,7 @@ class LocalLLMClient:
         except (httpx.HTTPError, KeyError, TypeError, ValueError) as error:
             raise InferenceUnavailable("Internal inference service is unavailable") from error
         finally:
-            self._admission.release(succeeded, time.monotonic() - started)
+            self._admission.release(succeeded, time.monotonic() - started, lease_id=lease_id)
 
     def metrics(self) -> InferenceMetrics:
         return self._admission.snapshot()
