@@ -163,6 +163,7 @@ def create_app(
                 roots=settings.document_roots,
                 chunk_size=settings.document_chunk_size,
                 chunk_overlap=settings.document_chunk_overlap,
+                index_db_path=settings.document_index_db_path,
             )
             indexer.reindex()
             app.state.document_indexer = indexer
@@ -651,6 +652,36 @@ def create_app(
     ) -> AdminAuditListResponse:
         events = app.state.account_store.list_admin_audit_events(limit=limit)
         return AdminAuditListResponse(events=events)
+
+    @app.post("/api/v1/admin/documents/reindex", tags=["administration"])
+    async def reindex_documents_endpoint(
+        request: Request,
+        identity: Identity = Depends(require_permission("admin:diagnostics")),
+    ) -> dict[str, Any]:
+        indexer: DocumentIndexer | None = app.state.document_indexer
+        if indexer is None:
+            return safe_error_response(
+                status.HTTP_503_SERVICE_UNAVAILABLE,
+                "service_unavailable",
+                "Document indexer is not configured.",
+                request.state.request_id,
+            )
+        report = await anyio.to_thread.run_sync(indexer.reindex)
+        audit_sink.record(
+            new_event(
+                "documents_reindex",
+                "allowed",
+                request.state.request_id,
+                identity.subject,
+                f"indexed={report.indexed_documents},reused={report.reused_documents}",
+            )
+        )
+        return {
+            "indexed_documents": report.indexed_documents,
+            "reused_documents": report.reused_documents,
+            "skipped_documents": report.skipped_documents,
+            "request_id": request.state.request_id,
+        }
 
     @app.get("/api/v1/admin/metrics", tags=["administration"])
     async def metrics_endpoint(

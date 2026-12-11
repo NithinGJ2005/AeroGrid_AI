@@ -76,3 +76,53 @@ def test_pdf_extraction_includes_page_number(tmp_path: Path):
     index.reindex()
     results = index.search("incident response", identity("employee"))
     assert results[0].citation.page == 1
+
+
+def test_fts5_bm25_ranks_rare_and_filename_matches_higher_and_sanitizes_syntax(tmp_path: Path):
+    write_document(
+        tmp_path,
+        "general_faq.md",
+        "Company policy covers general office policy and annual handbook policy updates.",
+        ["employee"],
+    )
+    write_document(
+        tmp_path,
+        "emp-001_leave_policy.md",
+        "Policy EMP-001 specifies 401(k) matching and bereavement leave rules.",
+        ["employee"],
+    )
+    index = DocumentIndexer([tmp_path], 300, 20)
+    index.reindex()
+
+    # Special FTS5 characters and boolean keywords must not raise syntax errors
+    results = index.search("What is Policy EMP-001 / 401(k)? NOT AND OR *", identity("employee"))
+    assert results
+    assert results[0].citation.filename == "emp-001_leave_policy.md"
+    assert results[0].score > 0
+
+
+def test_persistent_fts5_index_reuses_unchanged_docs_and_prefilters_low_selectivity_acls(tmp_path: Path):
+    docs_dir = tmp_path / "docs"
+    docs_dir.mkdir()
+    db_path = tmp_path / "fts_index.sqlite3"
+
+    for i in range(49):
+        write_document(docs_dir, f"public_{i}.md", f"Quarterly engineering update number {i}.", ["employee"])
+    write_document(docs_dir, "exec_merger.md", "Project Falcon acquisition budget terms.", ["executive"])
+
+    index = DocumentIndexer([docs_dir], 300, 20, index_db_path=db_path)
+    report1 = index.reindex()
+    assert report1.indexed_documents == 50
+
+    # Standard employee cannot see the 1 restricted doc even when querying exact rare terms
+    assert index.search("Falcon acquisition budget", identity("employee")) == []
+    exec_hits = index.search("Falcon acquisition budget", identity("executive"))
+    assert len(exec_hits) == 1
+    assert exec_hits[0].citation.filename == "exec_merger.md"
+
+    # Second instance pointing at same SQLite file reuses unchanged docs cleanly
+    index2 = DocumentIndexer([docs_dir], 300, 20, index_db_path=db_path)
+    report2 = index2.reindex()
+    assert report2.reused_documents == 50
+    assert report2.indexed_documents == 0
+    assert index2.search("Falcon acquisition budget", identity("executive"))[0].citation.filename == "exec_merger.md"

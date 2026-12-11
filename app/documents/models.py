@@ -34,7 +34,7 @@ class IndexedDocument:
 class SearchResult:
     content: str
     citation: SourceCitation
-    score: int
+    score: float
 
 
 @dataclass(frozen=True)

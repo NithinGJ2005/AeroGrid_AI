@@ -77,6 +77,7 @@ class Settings(BaseSettings):
     database_query_timeout_seconds: int = Field(default=10, ge=1, le=300)
     database_max_result_rows: int = Field(default=100, ge=1, le=1000)
     document_roots: list[Path] = Field(default_factory=list)
+    document_index_db_path: Path | None = None
     document_chunk_size: int = Field(default=800, ge=100, le=5000)
     document_chunk_overlap: int = Field(default=120, ge=0, le=1000)
     llm_enabled: bool = False
