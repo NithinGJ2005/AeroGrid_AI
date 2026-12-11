@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 import uuid
@@ -14,7 +15,7 @@ import anyio
 from fastapi import Depends, FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.audit import InMemoryAuditSink, JsonlAuditSink, new_event
@@ -765,6 +766,73 @@ def create_app(
             tool_trace=result.tool_trace,
             request_id=request.state.request_id,
             conversation_id=getattr(result, "conversation_id", None),
+        )
+
+    @app.post("/api/v1/chat/stream", tags=["chat"])
+    async def chat_stream_endpoint(
+        request: Request,
+        payload: ChatRequest,
+        identity: Identity = Depends(require_permission("chat:use")),
+    ):
+        assistant: IntranetAssistantService | None = app.state.assistant_service
+        if assistant is None:
+            return safe_error_response(
+                status.HTTP_503_SERVICE_UNAVAILABLE,
+                "service_unavailable",
+                "The assistant inference service is not configured or available.",
+                request.state.request_id,
+            )
+
+        stream_gen = assistant.astream(
+            payload.message,
+            identity,
+            request.state.request_id,
+            conversation_id=payload.conversation_id,
+        )
+        try:
+            first_event = await anext(stream_gen)
+        except StopAsyncIteration:
+            return safe_error_response(
+                status.HTTP_500_INTERNAL_SERVER_ERROR,
+                "stream_empty",
+                "The assistant failed to start a response stream.",
+                request.state.request_id,
+            )
+        except ConversationAccessError as error:
+            audit_sink.record(
+                new_event(
+                    "conversation_access",
+                    "denied",
+                    request.state.request_id,
+                    identity.subject,
+                    payload.conversation_id,
+                )
+            )
+            raise AuthorizationFailure(403, "Conversation access is not permitted") from error
+
+        def _format_sse(event_obj: dict[str, Any]) -> str:
+            event_name = event_obj.get("event", "message")
+            data_json = json.dumps(event_obj.get("data", {}), separators=(",", ":"))
+            return f"event: {event_name}\ndata: {data_json}\n\n"
+
+        async def event_publisher():
+            try:
+                yield _format_sse(first_event)
+                async for item in stream_gen:
+                    if await request.is_disconnected():
+                        break
+                    yield _format_sse(item)
+            finally:
+                await stream_gen.aclose()
+
+        return StreamingResponse(
+            event_publisher(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
         )
 
     @app.get("/api/v1/conversations", response_model=ConversationListResponse, tags=["chat"])

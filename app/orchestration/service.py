@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import logging
 import secrets
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
-from typing import Any, Sequence
+from typing import Any
 
 import anyio
 
@@ -13,10 +14,21 @@ from app.audit import AuditSink, new_event
 from app.auth.service import Identity
 from app.config import Settings
 from app.documents.models import SourceCitation
-from app.llm.service import ChatMessage, LocalLLMClient
+from app.llm.service import (
+    ChatMessage,
+    InferenceError,
+    InferenceOverloaded,
+    LocalLLMClient,
+)
 from app.orchestration.graph import (
     AssistantState,
+    _build_synthesis_prompt,
+    _execute_tool_step,
     _format_system_prompt,
+    _openai_tools_for_identity,
+    _permitted_tools,
+    _process_reason_output,
+    _supports_native_tool_kwargs,
     build_async_orchestration_graph,
     build_orchestration_graph,
 )
@@ -202,3 +214,160 @@ class IntranetAssistantService:
         return await anyio.to_thread.run_sync(
             self._format_result, result_state, identity, request_id, message, resolved_cid
         )
+
+    async def _run_reason_once(
+        self,
+        state: AssistantState,
+        use_native_kwargs: bool,
+    ) -> dict[str, Any]:
+        identity = state["identity"]
+        permitted = _permitted_tools(self._tool_registry, identity)
+        messages = list(state["messages"])
+        if use_native_kwargs and permitted:
+            openai_tools = _openai_tools_for_identity(self._tool_registry, identity)
+            if hasattr(self._llm_client, "agenerate"):
+                result = await self._llm_client.agenerate(
+                    messages, tools=openai_tools, tool_choice="auto"
+                )
+            else:
+                result = await anyio.to_thread.run_sync(
+                    self._llm_client.generate, messages, openai_tools, "auto"
+                )
+        else:
+            if hasattr(self._llm_client, "agenerate"):
+                result = await self._llm_client.agenerate(messages)
+            else:
+                result = await anyio.to_thread.run_sync(self._llm_client.generate, messages)
+        return _process_reason_output(state, result.content, result.tool_calls, permitted)
+
+    async def astream(
+        self,
+        message: str,
+        identity: Identity,
+        request_id: str,
+        history: Sequence[ChatMessage] | None = None,
+        conversation_id: str | None = None,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Stream orchestration status, synthesis tokens, verified citations, and completion."""
+        resolved_cid, state = await anyio.to_thread.run_sync(
+            self._prepare_initial_state, message, identity, request_id, history, conversation_id
+        )
+        native_tools = getattr(self._settings, "llm_native_tool_calling", False)
+        use_native_kwargs = _supports_native_tool_kwargs(self._llm_client, native_tools)
+
+        # Run the first reasoning turn before emitting SSE bytes so overload/unavailable
+        # raises directly to the HTTP layer (returning 429/503 JSON cleanly).
+        reason_update = await self._run_reason_once(state, use_native_kwargs)
+        state.update(reason_update)
+
+        emitted_any_event = False
+        try:
+            while (
+                state.get("pending_tool_name")
+                and state.get("step_count", 0) < state.get("max_iterations", self._max_iterations)
+            ):
+                tool_name = state["pending_tool_name"]
+                emitted_any_event = True
+                yield {
+                    "event": "status",
+                    "data": {
+                        "stage": "tool_execution",
+                        "tool": tool_name,
+                        "hop": state.get("step_count", 0) + 1,
+                    },
+                }
+                tool_update = await anyio.to_thread.run_sync(
+                    _execute_tool_step, state, self._tool_registry
+                )
+                state.update(tool_update)
+
+                if state.get("step_count", 0) >= state.get("max_iterations", self._max_iterations):
+                    break
+
+                yield {
+                    "event": "status",
+                    "data": {"stage": "reasoning", "hop": state.get("step_count", 0) + 1},
+                }
+                reason_update = await self._run_reason_once(state, use_native_kwargs)
+                state.update(reason_update)
+                if state.get("duplicate_call_detected"):
+                    break
+
+            final_text = state.get("final_response")
+            if final_text:
+                emitted_any_event = True
+                yield {"event": "status", "data": {"stage": "streaming"}}
+                yield {"event": "token", "data": {"delta": final_text}}
+            else:
+                emitted_any_event = True
+                yield {"event": "status", "data": {"stage": "synthesizing"}}
+                synthesis_prompt = _build_synthesis_prompt(state.get("evidence_nonce", ""))
+                synth_messages = list(state["messages"]) + [synthesis_prompt]
+                chunks: list[str] = []
+
+                if hasattr(self._llm_client, "astream"):
+                    if use_native_kwargs:
+                        openai_tools = _openai_tools_for_identity(self._tool_registry, identity)
+                        token_iter = (
+                            self._llm_client.astream(
+                                synth_messages, tools=openai_tools, tool_choice="none"
+                            )
+                            if openai_tools
+                            else self._llm_client.astream(synth_messages)
+                        )
+                    else:
+                        token_iter = self._llm_client.astream(synth_messages)
+                    async for delta in token_iter:
+                        chunks.append(delta)
+                        yield {"event": "token", "data": {"delta": delta}}
+                else:
+                    res = await anyio.to_thread.run_sync(self._llm_client.generate, synth_messages)
+                    chunks.append(res.content)
+                    yield {"event": "token", "data": {"delta": res.content}}
+
+                final_text = "".join(chunks) or "I could not produce a response."
+                state["final_response"] = final_text
+
+            for citation in state.get("citations", []):
+                yield {
+                    "event": "citation",
+                    "data": {
+                        "document_id": citation.document_id,
+                        "filename": citation.filename,
+                        "page": citation.page,
+                    },
+                }
+
+            chat_result = await anyio.to_thread.run_sync(
+                self._format_result, state, identity, request_id, message, resolved_cid
+            )
+            yield {
+                "event": "done",
+                "data": {
+                    "conversation_id": chat_result.conversation_id,
+                    "tool_trace": chat_result.tool_trace,
+                    "request_id": request_id,
+                },
+            }
+        except InferenceOverloaded:
+            if not emitted_any_event:
+                raise
+            yield {
+                "event": "error",
+                "data": {
+                    "error": "service_overloaded",
+                    "message": "The inference service is temporarily busy. Please retry shortly.",
+                    "request_id": request_id,
+                },
+            }
+        except InferenceError:
+            if not emitted_any_event:
+                raise
+            yield {
+                "event": "error",
+                "data": {
+                    "error": "service_unavailable",
+                    "message": "The assistant inference service is temporarily unavailable.",
+                    "request_id": request_id,
+                },
+            }

@@ -464,18 +464,22 @@ function App() {
         "X-CSRF-Token": getCsrfToken()
       };
 
+      const activeConv = conversations.find(c => c.id === currentChatId);
+      const payloadBody = { message: textToSend };
+      if (activeConv && activeConv.backendConversationId) {
+        payloadBody.conversation_id = activeConv.backendConversationId;
+      }
+
       const started = performance.now();
-      const response = await fetch("/api/v1/chat", {
+      const response = await fetch("/api/v1/chat/stream", {
         method: "POST",
         headers,
-        body: JSON.stringify({ message: textToSend }),
+        body: JSON.stringify(payloadBody),
         signal: controller.signal
       });
 
-      const latencyMs = Math.round(performance.now() - started);
-      const data = await response.json().catch(() => ({}));
-
       if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
         logAuditEvent("assistant_chat", "denied", `HTTP ${response.status}`);
         if (response.status === 401) {
           setTokenModalOpen(true);
@@ -495,25 +499,86 @@ function App() {
         return;
       }
 
+      const assistantMsgId = "ai-" + Date.now();
+      let streamedText = "";
+      let streamedCitations = [];
+      let streamedTrace = null;
+      let resolvedConversationId = payloadBody.conversation_id || null;
+
+      setMessages(prev => [...prev, {
+        id: assistantMsgId,
+        role: "assistant",
+        content: "",
+        citations: [],
+        time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+        toolTrace: null
+      }]);
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let currentEvent = "message";
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop() || "";
+        for (const rawLine of lines) {
+          const line = rawLine.replace(/\r$/, "");
+          if (line.startsWith("event:")) {
+            currentEvent = line.slice(6).trim();
+          } else if (line.startsWith("data:")) {
+            const rawData = line.slice(5).trim();
+            if (!rawData) continue;
+            let parsed = {};
+            try { parsed = JSON.parse(rawData); } catch (_) { continue; }
+            if (currentEvent === "status") {
+              if (parsed.stage === "tool_execution" && parsed.tool) {
+                streamedTrace = `Running ${parsed.tool}...`;
+              }
+            } else if (currentEvent === "token" && typeof parsed.delta === "string") {
+              streamedText += parsed.delta;
+            } else if (currentEvent === "citation") {
+              streamedCitations = [...streamedCitations, parsed];
+            } else if (currentEvent === "done") {
+              if (parsed.conversation_id) resolvedConversationId = parsed.conversation_id;
+              if (parsed.tool_trace) streamedTrace = parsed.tool_trace;
+            } else if (currentEvent === "error") {
+              streamedText = streamedText || parsed.message || "Error during response stream.";
+            }
+            setMessages(prev => prev.map(m => m.id === assistantMsgId ? {
+              ...m,
+              content: streamedText,
+              citations: streamedCitations,
+              toolTrace: streamedTrace
+            } : m));
+          }
+        }
+      }
+
+      const latencyMs = Math.round(performance.now() - started);
       logAuditEvent("assistant_chat", "allowed", `${latencyMs}ms latency`);
 
-      const assistantMsg = {
-        id: "ai-" + Date.now(),
+      const finalMsg = {
+        id: assistantMsgId,
         role: "assistant",
-        content: data.response,
-        citations: data.citations || [],
+        content: streamedText,
+        citations: streamedCitations,
         latencyMs,
         time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-        toolTrace: data.tool_trace || (data.citations && data.citations.length > 0
-          ? `Scanned internal documents: ${data.citations.map(c => c.filename).join(", ")}`
+        toolTrace: streamedTrace || (streamedCitations.length > 0
+          ? `Scanned internal documents: ${streamedCitations.map(c => c.filename).join(", ")}`
           : null)
       };
 
-      setMessages(prev => [...prev, assistantMsg]);
+      setMessages(prev => prev.map(m => m.id === assistantMsgId ? finalMsg : m));
       setConversations(prev => prev.map(c => c.id === currentChatId ? {
         ...c,
+        backendConversationId: resolvedConversationId || c.backendConversationId,
         updatedAt: Date.now(),
-        messages: [...(c.messages || []), assistantMsg]
+        messages: [...(c.messages || []), finalMsg]
       } : c));
     } catch (err) {
       if (err.name !== "AbortError") {

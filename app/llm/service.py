@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 import time
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -369,6 +371,78 @@ class LocalLLMClient:
             result = self._extract_result(response.json(), self._model)
             succeeded = True
             return result
+        except InferenceOverloaded:
+            raise
+        except (httpx.HTTPError, KeyError, TypeError, ValueError) as error:
+            raise InferenceUnavailable("Internal inference service is unavailable") from error
+        finally:
+            self._admission.release(succeeded, time.monotonic() - started)
+
+    async def astream(
+        self,
+        messages: list[ChatMessage],
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | None = None,
+    ) -> AsyncIterator[str]:
+        """Stream token deltas asynchronously from the internal OpenAI-compatible endpoint."""
+        # If subclass overrides generate() or lacks an AsyncClient, fall back to agenerate()
+        if (
+            type(self).generate is not LocalLLMClient.generate
+            or not hasattr(self, "_admission")
+            or not hasattr(self, "_base_url")
+            or self._async_client is None
+        ):
+            result = await self.agenerate(messages, tools=tools, tool_choice=tool_choice)
+            if result.content:
+                yield result.content
+            return
+
+        await self._admission.acquire_async()
+        started = time.monotonic()
+        succeeded = False
+        emitted_any = False
+        try:
+            payload_data = self._build_payload(
+                self._model,
+                messages,
+                self._max_output_tokens,
+                stream=True,
+                tools=tools,
+                tool_choice=tool_choice,
+            )
+            async with self._async_client.stream(
+                "POST",
+                f"{self._base_url}/chat/completions",
+                json=payload_data,
+                timeout=self._timeout,
+            ) as response:
+                if response.status_code in {429, 503}:
+                    raise InferenceOverloaded("Internal inference service is busy")
+                response.raise_for_status()
+                async for line in response.aiter_lines():
+                    if not line:
+                        continue
+                    stripped = line.strip()
+                    if not stripped.startswith("data:"):
+                        continue
+                    data_str = stripped[5:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+                    choices = chunk.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta") or {}
+                    content_piece = delta.get("content")
+                    if isinstance(content_piece, str) and content_piece:
+                        emitted_any = True
+                        yield content_piece
+            if not emitted_any:
+                raise ValueError("Empty streamed model content")
+            succeeded = True
         except InferenceOverloaded:
             raise
         except (httpx.HTTPError, KeyError, TypeError, ValueError) as error:
