@@ -9,10 +9,18 @@ from app.orchestration.mcp import (
     MCPToolRegistry,
     MCPToolResult,
 )
+from app.orchestration.memory import (
+    ConversationAccessError,
+    ConversationNotFoundError,
+    ConversationStore,
+)
 from app.orchestration.service import IntranetAssistantService
 
 __all__ = [
     "BaseMCPTool",
+    "ConversationAccessError",
+    "ConversationNotFoundError",
+    "ConversationStore",
     "DatabaseQueryMCPTool",
     "DocumentSearchMCPTool",
     "MCPToolRegistry",

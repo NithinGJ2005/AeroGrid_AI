@@ -90,7 +90,12 @@ class Settings(BaseSettings):
     llm_max_queue_depth: int = Field(default=10, ge=0, le=10000)
     llm_max_queue_wait_seconds: int = Field(default=30, ge=0, le=600)
     llm_internal_only: bool = True
+    llm_native_tool_calling: bool = False
     orchestration_max_iterations: int = Field(default=3, ge=1, le=10)
+    conversation_db_path: Path | None = None
+    conversation_max_history_messages: int = Field(default=10, ge=0, le=100)
+    conversation_history_char_budget: int = Field(default=6000, ge=500, le=32000)
+    conversation_retention_days: int = Field(default=30, ge=1, le=3650)
     anyio_thread_limiter: int = Field(default=60, ge=10, le=1000, description="AnyIO thread pool limiter per process (default 60)")
     dev_demo_accounts: list[dict[str, Any]] = Field(
         default_factory=lambda: [

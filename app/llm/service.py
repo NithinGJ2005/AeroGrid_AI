@@ -38,6 +38,7 @@ class GenerationResult:
     model: str
     prompt_tokens: int | None
     completion_tokens: int | None
+    tool_calls: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -243,37 +244,79 @@ class LocalLLMClient:
             settings.llm_max_queue_wait_seconds,
         )
 
-    def generate(self, messages: list[ChatMessage]) -> GenerationResult:
+    @staticmethod
+    def _build_payload(
+        model: str,
+        messages: list[ChatMessage],
+        max_tokens: int,
+        stream: bool = False,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": [message.model_dump() for message in messages],
+            "max_tokens": max_tokens,
+            "stream": stream,
+        }
+        if tools is not None:
+            payload["tools"] = tools
+        if tool_choice is not None:
+            payload["tool_choice"] = tool_choice
+        return payload
+
+    @staticmethod
+    def _extract_result(payload: dict[str, Any], default_model: str) -> GenerationResult:
+        choice = payload["choices"][0]
+        message = choice["message"]
+        raw_tool_calls = message.get("tool_calls")
+        tool_calls: tuple[dict[str, Any], ...] = (
+            tuple(tc for tc in raw_tool_calls if isinstance(tc, dict))
+            if isinstance(raw_tool_calls, list)
+            else ()
+        )
+        raw_content = message.get("content")
+        content = raw_content if isinstance(raw_content, str) else ""
+        if not content and not tool_calls:
+            raise ValueError("Empty model content")
+        usage = payload.get("usage", {})
+        return GenerationResult(
+            content=content,
+            model=str(payload.get("model", default_model)),
+            prompt_tokens=usage.get("prompt_tokens"),
+            completion_tokens=usage.get("completion_tokens"),
+            tool_calls=tool_calls,
+        )
+
+    def generate(
+        self,
+        messages: list[ChatMessage],
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | None = None,
+    ) -> GenerationResult:
         self._admission.acquire()
         started = time.monotonic()
         succeeded = False
         try:
+            payload_data = self._build_payload(
+                self._model,
+                messages,
+                self._max_output_tokens,
+                stream=False,
+                tools=tools,
+                tool_choice=tool_choice,
+            )
             response = self._client.post(
                 f"{self._base_url}/chat/completions",
-                json={
-                    "model": self._model,
-                    "messages": [message.model_dump() for message in messages],
-                    "max_tokens": self._max_output_tokens,
-                    "stream": False,
-                },
+                json=payload_data,
                 timeout=self._timeout,
             )
             if response.status_code in {429, 503}:
                 raise InferenceOverloaded("Internal inference service is busy")
             response.raise_for_status()
-            payload = response.json()
-            choice = payload["choices"][0]
-            content = choice["message"]["content"]
-            if not isinstance(content, str) or not content:
-                raise ValueError("Empty model content")
-            usage = payload.get("usage", {})
+            result = self._extract_result(response.json(), self._model)
             succeeded = True
-            return GenerationResult(
-                content=content,
-                model=str(payload.get("model", self._model)),
-                prompt_tokens=usage.get("prompt_tokens"),
-                completion_tokens=usage.get("completion_tokens"),
-            )
+            return result
         except InferenceOverloaded:
             raise
         except (httpx.HTTPError, KeyError, TypeError, ValueError) as error:
@@ -281,21 +324,30 @@ class LocalLLMClient:
         finally:
             self._admission.release(succeeded, time.monotonic() - started)
 
-    async def agenerate(self, messages: list[ChatMessage]) -> GenerationResult:
+    async def agenerate(
+        self,
+        messages: list[ChatMessage],
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | None = None,
+    ) -> GenerationResult:
         # If subclass overrides generate() or lacks full client setup, delegate safely to generate()
         if type(self).generate is not LocalLLMClient.generate or not hasattr(self, "_admission") or not hasattr(self, "_base_url"):
+            if tools is not None or tool_choice is not None:
+                return await anyio.to_thread.run_sync(self.generate, messages, tools, tool_choice)
             return await anyio.to_thread.run_sync(self.generate, messages)
 
         await self._admission.acquire_async()
         started = time.monotonic()
         succeeded = False
         try:
-            payload_data = {
-                "model": self._model,
-                "messages": [message.model_dump() for message in messages],
-                "max_tokens": self._max_output_tokens,
-                "stream": False,
-            }
+            payload_data = self._build_payload(
+                self._model,
+                messages,
+                self._max_output_tokens,
+                stream=False,
+                tools=tools,
+                tool_choice=tool_choice,
+            )
             if self._async_client is not None:
                 response = await self._async_client.post(
                     f"{self._base_url}/chat/completions",
@@ -314,19 +366,9 @@ class LocalLLMClient:
             if response.status_code in {429, 503}:
                 raise InferenceOverloaded("Internal inference service is busy")
             response.raise_for_status()
-            payload = response.json()
-            choice = payload["choices"][0]
-            content = choice["message"]["content"]
-            if not isinstance(content, str) or not content:
-                raise ValueError("Empty model content")
-            usage = payload.get("usage", {})
+            result = self._extract_result(response.json(), self._model)
             succeeded = True
-            return GenerationResult(
-                content=content,
-                model=str(payload.get("model", self._model)),
-                prompt_tokens=usage.get("prompt_tokens"),
-                completion_tokens=usage.get("completion_tokens"),
-            )
+            return result
         except InferenceOverloaded:
             raise
         except (httpx.HTTPError, KeyError, TypeError, ValueError) as error:

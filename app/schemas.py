@@ -36,6 +36,32 @@ class ChatResponse(BaseModel):
     citations: list[SourceCitationResponse] = Field(default_factory=list)
     tool_trace: str | None = None
     request_id: str
+    conversation_id: str | None = None
+
+
+class ConversationMessageResponse(BaseModel):
+    role: str
+    content: str
+    created_at: str
+
+
+class ConversationSummaryResponse(BaseModel):
+    conversation_id: str
+    title: str
+    created_at: str
+    updated_at: str
+
+
+class ConversationListResponse(BaseModel):
+    conversations: list[ConversationSummaryResponse]
+
+
+class ConversationDetailResponse(BaseModel):
+    conversation_id: str
+    title: str
+    created_at: str
+    updated_at: str
+    messages: list[ConversationMessageResponse]
 
 
 class MCPToolDescriptor(BaseModel):

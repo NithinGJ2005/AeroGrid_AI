@@ -36,10 +36,19 @@ from app.orchestration.mcp import (
     MCPToolRegistry,
     MCPValidationError,
 )
+from app.orchestration.memory import (
+    ConversationAccessError,
+    ConversationNotFoundError,
+    ConversationStore,
+)
 from app.orchestration.service import IntranetAssistantService
 from app.schemas import (
     ChatRequest,
     ChatResponse,
+    ConversationDetailResponse,
+    ConversationListResponse,
+    ConversationMessageResponse,
+    ConversationSummaryResponse,
     ErrorResponse,
     HealthResponse,
     LoginRequest,
@@ -102,6 +111,7 @@ def create_app(
     database_service: DatabaseQueryService | None = None,
     account_store: AccountStore | None = None,
     revocation_store: SessionRevocationStore | None = None,
+    conversation_store: ConversationStore | None = None,
 ) -> FastAPI:
     settings = settings or get_settings()
     app = FastAPI(title=settings.app_name, docs_url=None, redoc_url=None, lifespan=lifespan)
@@ -201,6 +211,18 @@ def create_app(
     else:
         app.state.llm_client = None
 
+    # Initialize Conversation Store for per-user multi-turn memory
+    if conversation_store is not None:
+        app.state.conversation_store = conversation_store
+    else:
+        if settings.conversation_db_path is not None:
+            conv_db_path: Path | str = settings.conversation_db_path
+        elif settings.app_env is Environment.TEST or str(settings.auth_db_path) == ":memory:":
+            conv_db_path = ":memory:"
+        else:
+            conv_db_path = settings.auth_db_path.parent / "conversations.sqlite3"
+        app.state.conversation_store = ConversationStore(conv_db_path)
+
     # Initialize Intranet Assistant Service
     if app.state.llm_client is not None:
         app.state.assistant_service = IntranetAssistantService(
@@ -208,6 +230,7 @@ def create_app(
             llm_client=app.state.llm_client,
             tool_registry=tool_registry,
             audit_sink=audit_sink,
+            conversation_store=app.state.conversation_store,
         )
     else:
         app.state.assistant_service = None
@@ -669,12 +692,35 @@ def create_app(
                 "The assistant inference service is not configured or available.",
                 request.state.request_id,
             )
-        if hasattr(assistant, "aask"):
-            result = await assistant.aask(payload.message, identity, request.state.request_id)
-        else:
-            result = await anyio.to_thread.run_sync(
-                assistant.ask, payload.message, identity, request.state.request_id
+        try:
+            if hasattr(assistant, "aask"):
+                result = await assistant.aask(
+                    payload.message,
+                    identity,
+                    request.state.request_id,
+                    conversation_id=payload.conversation_id,
+                )
+            else:
+                result = await anyio.to_thread.run_sync(
+                    assistant.ask,
+                    payload.message,
+                    identity,
+                    request.state.request_id,
+                    None,
+                    payload.conversation_id,
+                )
+        except ConversationAccessError as error:
+            audit_sink.record(
+                new_event(
+                    "conversation_access",
+                    "denied",
+                    request.state.request_id,
+                    identity.subject,
+                    payload.conversation_id,
+                )
             )
+            raise AuthorizationFailure(403, "Conversation access is not permitted") from error
+
         return ChatResponse(
             response=result.response,
             citations=[
@@ -687,7 +733,95 @@ def create_app(
             ],
             tool_trace=result.tool_trace,
             request_id=request.state.request_id,
+            conversation_id=getattr(result, "conversation_id", None),
         )
+
+    @app.get("/api/v1/conversations", response_model=ConversationListResponse, tags=["chat"])
+    async def list_conversations_endpoint(
+        limit: int = 50,
+        identity: Identity = Depends(require_permission("chat:use")),
+    ) -> ConversationListResponse:
+        rows = await anyio.to_thread.run_sync(
+            app.state.conversation_store.list_conversations, identity.subject, limit
+        )
+        return ConversationListResponse(
+            conversations=[ConversationSummaryResponse(**row) for row in rows]
+        )
+
+    @app.get("/api/v1/conversations/{conversation_id}", response_model=ConversationDetailResponse, tags=["chat"])
+    async def get_conversation_endpoint(
+        request: Request,
+        conversation_id: str,
+        identity: Identity = Depends(require_permission("chat:use")),
+    ) -> ConversationDetailResponse:
+        try:
+            detail = await anyio.to_thread.run_sync(
+                app.state.conversation_store.get_conversation, conversation_id, identity.subject
+            )
+        except ConversationNotFoundError:
+            return safe_error_response(
+                status.HTTP_404_NOT_FOUND,
+                "not_found",
+                "Conversation not found.",
+                request.state.request_id,
+            )
+        except ConversationAccessError as error:
+            audit_sink.record(
+                new_event(
+                    "conversation_access",
+                    "denied",
+                    request.state.request_id,
+                    identity.subject,
+                    conversation_id,
+                )
+            )
+            raise AuthorizationFailure(403, "Conversation access is not permitted") from error
+        return ConversationDetailResponse(
+            conversation_id=detail["conversation_id"],
+            title=detail["title"],
+            created_at=detail["created_at"],
+            updated_at=detail["updated_at"],
+            messages=[ConversationMessageResponse(**m) for m in detail["messages"]],
+        )
+
+    @app.delete("/api/v1/conversations/{conversation_id}", tags=["chat"])
+    async def delete_conversation_endpoint(
+        request: Request,
+        conversation_id: str,
+        identity: Identity = Depends(require_permission("chat:use")),
+    ):
+        try:
+            await anyio.to_thread.run_sync(
+                app.state.conversation_store.delete_conversation, conversation_id, identity.subject
+            )
+        except ConversationNotFoundError:
+            return safe_error_response(
+                status.HTTP_404_NOT_FOUND,
+                "not_found",
+                "Conversation not found.",
+                request.state.request_id,
+            )
+        except ConversationAccessError as error:
+            audit_sink.record(
+                new_event(
+                    "conversation_access",
+                    "denied",
+                    request.state.request_id,
+                    identity.subject,
+                    conversation_id,
+                )
+            )
+            raise AuthorizationFailure(403, "Conversation access is not permitted") from error
+        audit_sink.record(
+            new_event(
+                "conversation_delete",
+                "allowed",
+                request.state.request_id,
+                identity.subject,
+                conversation_id,
+            )
+        )
+        return {"status": "deleted", "conversation_id": conversation_id, "request_id": request.state.request_id}
 
     @app.get("/api/v1/mcp/tools", response_model=MCPToolsListResponse, tags=["mcp"])
     async def list_mcp_tools(
