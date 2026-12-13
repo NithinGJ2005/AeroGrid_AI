@@ -46,11 +46,19 @@ class AssistantState(TypedDict):
     error: str | None
 
 
+_SYSTEM_PROMPT_CACHE: dict[tuple[int, frozenset[str]], str] = {}
+
+
 def _format_system_prompt(tool_registry: MCPToolRegistry, identity: Identity | None = None) -> str:
     if identity is not None:
         descriptors = tool_registry.list_descriptors_for_identity(identity)
     else:
         descriptors = tool_registry.list_descriptors()
+    cache_key = (id(tool_registry), frozenset(d["name"] for d in descriptors))
+    cached = _SYSTEM_PROMPT_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
     tools_desc_lines = []
     for d in descriptors:
         name = d["name"]
@@ -60,7 +68,7 @@ def _format_system_prompt(tool_registry: MCPToolRegistry, identity: Identity | N
 
     tools_text = "\n".join(tools_desc_lines) if tools_desc_lines else "No tools available."
 
-    return (
+    prompt = (
         "You are the Enterprise Intranet Assistant, a secure and helpful assistant for employees.\n"
         "You have access to approved internal MCP tools to retrieve documents and query company databases.\n\n"
         "=== APPROVED TOOLS ===\n"
@@ -84,6 +92,9 @@ def _format_system_prompt(tool_registry: MCPToolRegistry, identity: Identity | N
         "   - If the query returns 0 rows or indicates no records were found, state truthfully that no matching records were found for that department in internal company records.\n"
         "   - NEVER fabricate employee records, and NEVER silently broaden or substitute the department name (e.g. do NOT substitute 'Engineering' when 'Data Engineering' was asked).\n"
     )
+    if len(_SYSTEM_PROMPT_CACHE) < 128:
+        _SYSTEM_PROMPT_CACHE[cache_key] = prompt
+    return prompt
 
 
 def _extract_json_object(text: str) -> dict[str, Any] | None:

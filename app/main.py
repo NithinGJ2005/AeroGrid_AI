@@ -102,6 +102,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 await llm_client.aclose()
             elif hasattr(llm_client, "close"):
                 llm_client.close()
+        audit_sink = getattr(app.state, "audit_sink", None)
+        if audit_sink is not None and hasattr(audit_sink, "close"):
+            audit_sink.close()
         logger.info("application_stopped")
 
 
@@ -741,6 +744,13 @@ def create_app(
                     None,
                     payload.conversation_id,
                 )
+        except ValueError as error:
+            return safe_error_response(
+                status.HTTP_422_UNPROCESSABLE_ENTITY,
+                "invalid_request",
+                str(error),
+                request.state.request_id,
+            )
         except ConversationAccessError as error:
             audit_sink.record(
                 new_event(
@@ -796,6 +806,13 @@ def create_app(
                 status.HTTP_500_INTERNAL_SERVER_ERROR,
                 "stream_empty",
                 "The assistant failed to start a response stream.",
+                request.state.request_id,
+            )
+        except ValueError as error:
+            return safe_error_response(
+                status.HTTP_422_UNPROCESSABLE_ENTITY,
+                "invalid_request",
+                str(error),
                 request.state.request_id,
             )
         except ConversationAccessError as error:
@@ -864,6 +881,13 @@ def create_app(
                 "Conversation not found.",
                 request.state.request_id,
             )
+        except ValueError as error:
+            return safe_error_response(
+                status.HTTP_422_UNPROCESSABLE_ENTITY,
+                "invalid_request",
+                str(error),
+                request.state.request_id,
+            )
         except ConversationAccessError as error:
             audit_sink.record(
                 new_event(
@@ -898,6 +922,13 @@ def create_app(
                 status.HTTP_404_NOT_FOUND,
                 "not_found",
                 "Conversation not found.",
+                request.state.request_id,
+            )
+        except ValueError as error:
+            return safe_error_response(
+                status.HTTP_422_UNPROCESSABLE_ENTITY,
+                "invalid_request",
+                str(error),
                 request.state.request_id,
             )
         except ConversationAccessError as error:

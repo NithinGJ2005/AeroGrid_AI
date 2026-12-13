@@ -12,7 +12,8 @@ from pathlib import Path
 import fitz
 
 from app.auth.service import Identity
-from app.documents.models import DocumentChunk, IndexedDocument, IndexingReport, SearchResult, SourceCitation
+from app.cache import BoundedTTLCache
+from app.documents.models import DocumentChunk, IndexingReport, SearchResult, SourceCitation
 
 SUPPORTED_SUFFIXES = frozenset({".pdf", ".txt", ".md", ".markdown"})
 TOKEN_PATTERN = re.compile(r"[\w-]+", re.UNICODE)
@@ -55,12 +56,17 @@ class DocumentIndexer:
         chunk_size: int,
         chunk_overlap: int,
         index_db_path: Path | str | None = None,
+        search_cache_ttl_seconds: float = 30.0,
+        search_cache_max_size: int = 256,
     ) -> None:
         self._roots = [self._validated_root(root) for root in roots]
         self._chunk_size = chunk_size
         self._chunk_overlap = chunk_overlap
-        self._documents: dict[str, IndexedDocument] = {}
         self._lock = threading.RLock()
+        self._local = threading.local()
+        self._search_cache: BoundedTTLCache[tuple[str, tuple[str, ...], int], list[SearchResult]] = (
+            BoundedTTLCache(max_size=search_cache_max_size, ttl_seconds=search_cache_ttl_seconds)
+        )
 
         self._db_path_str = str(index_db_path) if index_db_path is not None else ":memory:"
         self._is_memory = self._db_path_str == ":memory:"
@@ -74,14 +80,17 @@ class DocumentIndexer:
     def _connect(self) -> sqlite3.Connection:
         if self._memory_conn is not None:
             return self._memory_conn
-        conn = sqlite3.connect(self._db_path_str, check_same_thread=False)
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
+        if conn is None:
+            conn = sqlite3.connect(self._db_path_str, check_same_thread=False)
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            self._local.conn = conn
         return conn
 
     def _close_if_needed(self, conn: sqlite3.Connection) -> None:
-        if self._memory_conn is None:
-            conn.close()
+        # Connection is kept thread-local to avoid per-search open/close syscalls.
+        del conn
 
     def _init_schema(self) -> None:
         with self._lock:
@@ -176,8 +185,6 @@ class DocumentIndexer:
                         "SELECT document_id, content_hash FROM indexed_documents"
                     ).fetchall()
                 }
-                previous = self._documents
-                current: dict[str, IndexedDocument] = {}
                 seen_ids: set[str] = set()
                 indexed = reused = skipped = 0
 
@@ -207,9 +214,6 @@ class DocumentIndexer:
                         seen_ids.add(document_id)
 
                         if existing_hashes.get(document_id) == content_hash:
-                            prev_doc = previous.get(document_id)
-                            if prev_doc is not None:
-                                current[document_id] = prev_doc
                             reused += 1
                             continue
 
@@ -244,14 +248,6 @@ class DocumentIndexer:
                                 """,
                                 [(c.document_id, c.filename, c.page, c.content) for c in chunks],
                             )
-
-                        current[document_id] = IndexedDocument(
-                            document_id=document_id,
-                            content_hash=content_hash,
-                            filename=resolved.name,
-                            allowed_roles=roles,
-                            chunks=tuple(chunks),
-                        )
                         indexed += 1
 
                 # Remove deleted documents so stale chunks are never searchable
@@ -262,7 +258,7 @@ class DocumentIndexer:
                     conn.execute("DELETE FROM indexed_documents WHERE document_id = ?", (stale_id,))
 
                 conn.commit()
-                self._documents = current
+                self._search_cache.clear()
                 return IndexingReport(indexed, reused, skipped)
             finally:
                 self._close_if_needed(conn)
@@ -313,9 +309,14 @@ class DocumentIndexer:
         if not fts_query:
             return []
 
-        roles = sorted(identity.roles)
-        role_placeholders = ",".join("?" for _ in roles)
+        roles = tuple(sorted(identity.roles))
         bounded_limit = max(1, min(limit, 50))
+        cache_key = (fts_query, roles, bounded_limit)
+        cached = self._search_cache.get(cache_key)
+        if cached is not None:
+            return list(cached)
+
+        role_placeholders = ",".join("?" for _ in roles)
 
         sql = f"""
             SELECT
@@ -355,4 +356,5 @@ class DocumentIndexer:
                     score=round(positive_score, 6),
                 )
             )
-        return results
+        self._search_cache.set(cache_key, results)
+        return list(results)

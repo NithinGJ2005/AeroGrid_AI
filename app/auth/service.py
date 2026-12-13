@@ -147,15 +147,23 @@ class LocalAccountAuthenticator:
             else:
                 raise AuthenticationFailure("Invalid or expired session token") from primary_err
 
-        # Check session revocation if jti is present
+        # Check session revocation and synchronize live account state
         jti = claims.get("jti")
         subject = claims.get("sub", "")
-        if jti and self._revocation_store and self._revocation_store.is_revoked(jti, subject=subject):
-            raise AuthenticationFailure("Session has been revoked")
+        if (
+            self._account_store
+            and self._revocation_store is self._account_store
+            and hasattr(self._account_store, "get_auth_state")
+        ):
+            revoked, account = self._account_store.get_auth_state(subject, jti)
+            if revoked:
+                raise AuthenticationFailure("Session has been revoked")
+        else:
+            if jti and self._revocation_store and self._revocation_store.is_revoked(jti, subject=subject):
+                raise AuthenticationFailure("Session has been revoked")
+            account = self._account_store.get_user(subject) if self._account_store else None
 
-        # Synchronize live account state (deactivation, password reset, and role changes)
         if self._account_store:
-            account = self._account_store.get_user(subject)
             if not account:
                 raise AuthenticationFailure("User account no longer exists")
             if not account.is_active:

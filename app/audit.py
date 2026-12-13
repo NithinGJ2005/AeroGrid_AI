@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import json
 import threading
+from collections import deque
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Protocol
+from typing import IO, Protocol
 
 
 @dataclass(frozen=True)
@@ -25,10 +26,10 @@ class AuditSink(Protocol):
 
 
 class InMemoryAuditSink:
-    """Non-persistent sink reserved for tests and local development."""
+    """Bounded non-persistent sink reserved for tests and local development."""
 
-    def __init__(self) -> None:
-        self.events: list[AuditEvent] = []
+    def __init__(self, max_events: int = 10_000) -> None:
+        self.events: deque[AuditEvent] = deque(maxlen=max_events)
 
     def record(self, event: AuditEvent) -> None:
         self.events.append(event)
@@ -53,11 +54,26 @@ class JsonlAuditSink:
         path.parent.mkdir(parents=True, exist_ok=True)
         self._path = path
         self._lock = threading.Lock()
+        self._file: IO[str] | None = None
+
+    def _ensure_open(self) -> IO[str]:
+        if self._file is None or self._file.closed:
+            self._file = self._path.open("a", encoding="utf-8", buffering=1)
+        return self._file
 
     def record(self, event: AuditEvent) -> None:
         line = json.dumps(asdict(event), separators=(",", ":")) + "\n"
-        with self._lock, self._path.open("a", encoding="utf-8") as audit_file:
-            audit_file.write(line)
+        with self._lock:
+            handle = self._ensure_open()
+            handle.write(line)
+            handle.flush()
+
+    def close(self) -> None:
+        with self._lock:
+            if self._file is not None and not self._file.closed:
+                self._file.flush()
+                self._file.close()
+                self._file = None
 
 
 def new_event(

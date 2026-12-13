@@ -696,6 +696,7 @@ class SqliteAuthStore:
         else:
             self.demo_accounts = [] if is_production else list(demo_accounts)
         self._lock = threading.Lock()
+        self._local = threading.local()
         self._memory_conn: sqlite3.Connection | None = None
 
         if self.db_path == ":memory:":
@@ -852,6 +853,46 @@ class SqliteAuthStore:
             finally:
                 if self._memory_conn is None:
                     conn.close()
+
+    def _thread_conn(self) -> sqlite3.Connection:
+        """Return a persistent thread-local SQLite connection for low-latency reads."""
+        if self._memory_conn is not None:
+            return self._memory_conn
+        conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
+        if conn is None:
+            conn = self._connect()
+            self._local.conn = conn
+        return conn
+
+    def get_auth_state(self, username: str, jti: str | None = None) -> tuple[bool, UserAccount | None]:
+        """Check session revocation and fetch live account state in a single SQLite round-trip."""
+        key = username.strip().lower()
+        if self._memory_conn is not None:
+            with self._lock:
+                revoked = False
+                if jti:
+                    revoked = (
+                        self._memory_conn.execute(
+                            "SELECT 1 FROM session_revocations WHERE jti = ?", (jti,)
+                        ).fetchone()
+                        is not None
+                    )
+                row = self._memory_conn.execute(
+                    "SELECT * FROM accounts WHERE username = ?", (key,)
+                ).fetchone()
+                return revoked, (self._row_to_account(row) if row else None)
+
+        conn = self._thread_conn()
+        revoked = False
+        if jti:
+            revoked = (
+                conn.execute(
+                    "SELECT 1 FROM session_revocations WHERE jti = ?", (jti,)
+                ).fetchone()
+                is not None
+            )
+        row = conn.execute("SELECT * FROM accounts WHERE username = ?", (key,)).fetchone()
+        return revoked, (self._row_to_account(row) if row else None)
 
     def get_user(self, username: str) -> UserAccount | None:
         key = username.strip().lower()

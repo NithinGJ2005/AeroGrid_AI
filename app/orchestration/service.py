@@ -14,6 +14,7 @@ from app.audit import AuditSink, new_event
 from app.auth.service import Identity
 from app.config import Settings
 from app.documents.models import SourceCitation
+from app.guardrails import sanitize_assistant_output, sanitize_user_input
 from app.llm.service import (
     ChatMessage,
     InferenceError,
@@ -117,18 +118,19 @@ class IntranetAssistantService:
         history: Sequence[ChatMessage] | None = None,
         conversation_id: str | None = None,
     ) -> tuple[str | None, AssistantState]:
+        clean_message = sanitize_user_input(message)
         resolved_cid, loaded_history = self._resolve_conversation_and_history(
-            message, identity, request_id, history, conversation_id
+            clean_message, identity, request_id, history, conversation_id
         )
 
         system_prompt = _format_system_prompt(self._tool_registry, identity)
         messages: list[ChatMessage] = [ChatMessage(role="system", content=system_prompt)]
         if loaded_history:
             messages.extend(loaded_history)
-        messages.append(ChatMessage(role="user", content=message))
+        messages.append(ChatMessage(role="user", content=clean_message))
 
         state: AssistantState = {
-            "query": message,
+            "query": clean_message,
             "messages": messages,
             "identity": identity,
             "request_id": request_id,
@@ -154,7 +156,9 @@ class IntranetAssistantService:
         user_message: str,
         conversation_id: str | None,
     ) -> ChatResult:
-        final_response = result_state.get("final_response") or "I could not produce a response."
+        final_response = sanitize_assistant_output(
+            result_state.get("final_response") or "I could not produce a response."
+        )
         citations = tuple(result_state.get("citations", []))
         tool_traces = result_state.get("tool_traces", [])
         tool_trace = " | ".join(tool_traces) if tool_traces else None
@@ -196,7 +200,7 @@ class IntranetAssistantService:
             message, identity, request_id, history, conversation_id
         )
         result_state = self._graph.invoke(initial_state)
-        return self._format_result(result_state, identity, request_id, message, resolved_cid)
+        return self._format_result(result_state, identity, request_id, initial_state["query"], resolved_cid)
 
     async def aask(
         self,
@@ -212,7 +216,7 @@ class IntranetAssistantService:
         )
         result_state = await self._async_graph.ainvoke(initial_state)
         return await anyio.to_thread.run_sync(
-            self._format_result, result_state, identity, request_id, message, resolved_cid
+            self._format_result, result_state, identity, request_id, initial_state["query"], resolved_cid
         )
 
     async def _run_reason_once(
@@ -339,7 +343,7 @@ class IntranetAssistantService:
                 }
 
             chat_result = await anyio.to_thread.run_sync(
-                self._format_result, state, identity, request_id, message, resolved_cid
+                self._format_result, state, identity, request_id, state["query"], resolved_cid
             )
             yield {
                 "event": "done",
