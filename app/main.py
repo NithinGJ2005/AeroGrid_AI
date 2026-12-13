@@ -81,6 +81,87 @@ def safe_error_response(status_code: int, error: str, message: str, request_id: 
     )
 
 
+class RequestContextMiddleware:
+    """Pure-ASGI request/correlation ID propagation and duration logging without BaseHTTPMiddleware overhead."""
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        supplied_request_id: str | None = None
+        supplied_correlation_id: str | None = None
+        for raw_key, raw_val in scope.get("headers", ()):
+            key = raw_key.lower()
+            if key == b"x-request-id":
+                supplied_request_id = raw_val.decode("latin-1")
+            elif key == b"x-correlation-id":
+                supplied_correlation_id = raw_val.decode("latin-1")
+
+        request_id = (
+            supplied_request_id
+            if supplied_request_id and supplied_request_id.isprintable()
+            else str(uuid.uuid4())
+        )
+        correlation_id = (
+            supplied_correlation_id
+            if supplied_correlation_id and supplied_correlation_id.isprintable()
+            else request_id
+        )
+        state = scope.setdefault("state", {})
+        state["request_id"] = request_id
+        state["correlation_id"] = correlation_id
+
+        started = time.perf_counter()
+        status_code = 500
+        response_started = False
+
+        async def send_wrapper(message) -> None:
+            nonlocal status_code, response_started
+            if message["type"] == "http.response.start":
+                response_started = True
+                status_code = message["status"]
+                headers = list(message.get("headers", ()))
+                headers.append((b"x-request-id", request_id.encode("latin-1")))
+                headers.append((b"x-correlation-id", correlation_id.encode("latin-1")))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_wrapper)
+        except Exception:
+            logger.error(
+                "unhandled_request_error",
+                extra={"request_id": request_id, "correlation_id": correlation_id},
+            )
+            if not response_started:
+                resp = safe_error_response(
+                    status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "An unexpected error occurred.",
+                    request_id,
+                )
+                resp.headers["X-Request-ID"] = request_id
+                resp.headers["X-Correlation-ID"] = correlation_id
+                status_code = resp.status_code
+                await resp(scope, receive, send)
+        finally:
+            logger.info(
+                "request_complete",
+                extra={
+                    "request_id": request_id,
+                    "correlation_id": correlation_id,
+                    "method": scope.get("method", ""),
+                    "path": scope.get("path", ""),
+                    "status_code": status_code,
+                    "duration_ms": round((time.perf_counter() - started) * 1000, 2),
+                },
+            )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings: Settings = app.state.settings
@@ -105,6 +186,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         audit_sink = getattr(app.state, "audit_sink", None)
         if audit_sink is not None and hasattr(audit_sink, "close"):
             audit_sink.close()
+        document_indexer = getattr(app.state, "document_indexer", None)
+        if document_indexer is not None and hasattr(document_indexer, "close"):
+            document_indexer.close()
+        conversation_store = getattr(app.state, "conversation_store", None)
+        if conversation_store is not None and hasattr(conversation_store, "close"):
+            conversation_store.close()
         logger.info("application_stopped")
 
 
@@ -131,6 +218,7 @@ def create_app(
         allow_methods=["*"],
         allow_headers=["*"],
     )
+    app.add_middleware(RequestContextMiddleware)
     app.state.settings = settings
     app.state.ready = False
     app.state.account_store = (
@@ -239,48 +327,6 @@ def create_app(
         )
     else:
         app.state.assistant_service = None
-
-    @app.middleware("http")
-    async def request_context(request: Request, call_next):
-        supplied_request_id = request.headers.get("X-Request-ID")
-        request_id = supplied_request_id if supplied_request_id and supplied_request_id.isprintable() else str(uuid.uuid4())
-        supplied_correlation_id = request.headers.get("X-Correlation-ID")
-        correlation_id = (
-            supplied_correlation_id
-            if supplied_correlation_id and supplied_correlation_id.isprintable()
-            else request_id
-        )
-        request.state.request_id = request_id
-        request.state.correlation_id = correlation_id
-        started = time.perf_counter()
-        try:
-            response = await call_next(request)
-        except Exception:
-            # Do not emit exception text or tracebacks: either may contain secrets, SQL, or paths.
-            logger.error(
-                "unhandled_request_error",
-                extra={"request_id": request_id, "correlation_id": correlation_id},
-            )
-            response = safe_error_response(
-                status.HTTP_500_INTERNAL_SERVER_ERROR,
-                "internal_error",
-                "An unexpected error occurred.",
-                request_id,
-            )
-        response.headers["X-Request-ID"] = request_id
-        response.headers["X-Correlation-ID"] = correlation_id
-        logger.info(
-            "request_complete",
-            extra={
-                "request_id": request_id,
-                "correlation_id": correlation_id,
-                "method": request.method,
-                "path": request.url.path,
-                "status_code": response.status_code,
-                "duration_ms": round((time.perf_counter() - started) * 1000, 2),
-            },
-        )
-        return response
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request: Request, _: RequestValidationError) -> JSONResponse:
@@ -691,6 +737,16 @@ def create_app(
     async def metrics_endpoint(
         identity: Identity = Depends(require_permission("admin:diagnostics")),
     ) -> dict[str, Any]:
+        caches: dict[str, Any] = {}
+        doc_indexer: DocumentIndexer | None = getattr(app.state, "document_indexer", None)
+        if doc_indexer is not None and hasattr(doc_indexer, "_search_cache"):
+            sc = doc_indexer._search_cache
+            caches["documents"] = {"hits": sc.hits, "misses": sc.misses, "size": len(sc)}
+        db_svc: DatabaseQueryService | None = getattr(app.state, "database_service", None)
+        if db_svc is not None and hasattr(db_svc, "_cache"):
+            dc = db_svc._cache
+            caches["database"] = {"hits": dc.hits, "misses": dc.misses, "size": len(dc)}
+
         llm_client: LocalLLMClient | None = app.state.llm_client
         if llm_client is not None:
             snapshot = llm_client.metrics()
@@ -699,7 +755,7 @@ def create_app(
                 if snapshot.completed > 0
                 else 0.0
             )
-            return {
+            payload: dict[str, Any] = {
                 "in_flight": snapshot.in_flight,
                 "queue_depth": snapshot.queue_depth,
                 "max_in_flight": snapshot.max_in_flight,
@@ -711,7 +767,10 @@ def create_app(
                 "total_latency_seconds": round(snapshot.total_latency_seconds, 2),
                 "avg_latency_seconds": avg_latency,
             }
-        return {"status": "llm_client_not_configured"}
+            if caches:
+                payload["caches"] = caches
+            return payload
+        return {"status": "llm_client_not_configured", **({"caches": caches} if caches else {})}
 
     @app.post("/api/v1/chat", response_model=ChatResponse, tags=["chat"])
     async def chat_endpoint(

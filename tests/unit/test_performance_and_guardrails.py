@@ -177,3 +177,66 @@ def test_guardrails_input_output_and_conversation_id_validation():
         json={"message": "Hello", "conversation_id": "../../etc/passwd"},
     )
     assert bad.status_code == 422
+
+
+def test_metrics_exposes_cache_stats_and_pure_asgi_headers(tmp_path: Path):
+    doc = tmp_path / "policy.md"
+    doc.write_text("Annual leave is 25 days.", encoding="utf-8")
+    doc.with_suffix(".md.acl.json").write_text(json.dumps({"allowed_roles": ["employee"]}), encoding="utf-8")
+
+    cfg = Settings(
+        _env_file=None,
+        app_env="test",
+        secret_key="k" * 32,
+        dev_auth_signing_key="s" * 32,
+        enable_development_auth=True,
+        llm_enabled=False,
+        document_roots=[tmp_path],
+        role_permission_map={
+            "employee": ["chat:use", "documents:search"],
+            "admin": ["chat:use", "admin:diagnostics"],
+        },
+    )
+    app = create_app(cfg)
+    with TestClient(app) as client:
+        emp_token = jwt.encode(
+            {
+                "sub": "alice",
+                "roles": ["employee"],
+                "aud": cfg.auth_audience,
+                "exp": datetime.now(timezone.utc) + timedelta(minutes=10),
+            },
+            cfg.dev_auth_signing_key.get_secret_value(),
+            algorithm="HS256",
+        )
+        adm_token = jwt.encode(
+            {
+                "sub": "admin",
+                "roles": ["admin"],
+                "aud": cfg.auth_audience,
+                "exp": datetime.now(timezone.utc) + timedelta(minutes=10),
+            },
+            cfg.dev_auth_signing_key.get_secret_value(),
+            algorithm="HS256",
+        )
+
+        # Two identical searches -> 1 miss, 1 hit
+        for _ in range(2):
+            res = client.post(
+                "/api/v1/mcp/tools/search_documents",
+                headers={"Authorization": f"Bearer {emp_token}", "X-Request-ID": "req-cache-1"},
+                json={"parameters": {"query": "annual leave"}},
+            )
+            assert res.status_code == 200
+            assert res.headers["X-Request-ID"] == "req-cache-1"
+            assert res.headers["X-Correlation-ID"] == "req-cache-1"
+
+        metrics_res = client.get(
+            "/api/v1/admin/metrics",
+            headers={"Authorization": f"Bearer {adm_token}"},
+        )
+        assert metrics_res.status_code == 200
+        caches = metrics_res.json()["caches"]
+        assert caches["documents"]["misses"] == 1
+        assert caches["documents"]["hits"] == 1
+        assert caches["documents"]["size"] == 1

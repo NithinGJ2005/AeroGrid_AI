@@ -99,6 +99,8 @@ def _format_system_prompt(tool_registry: MCPToolRegistry, identity: Identity | N
 
 def _extract_json_object(text: str) -> dict[str, Any] | None:
     """Extract a balanced JSON object containing a 'tool' key from text."""
+    if '"tool"' not in text:
+        return None
     for start_idx in range(len(text)):
         if text[start_idx] == "{":
             depth = 0

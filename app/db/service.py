@@ -43,7 +43,8 @@ class QueryResult:
 def create_read_only_engine(database_url: str) -> Engine:
     """Create an engine; the database account itself must be read-only and least-privileged."""
     url = make_url(database_url)
-    return create_engine(url, pool_pre_ping=True)
+    use_pre_ping = not url.drivername.startswith("sqlite")
+    return create_engine(url, pool_pre_ping=use_pre_ping)
 
 
 class DatabaseQueryService:

@@ -42,6 +42,7 @@ class ConversationStore:
         if not self._is_memory:
             Path(self._db_path_str).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
+        self._local = threading.local()
         self._memory_conn = (
             sqlite3.connect(":memory:", check_same_thread=False) if self._is_memory else None
         )
@@ -50,14 +51,26 @@ class ConversationStore:
     def _connect(self) -> sqlite3.Connection:
         if self._memory_conn is not None:
             return self._memory_conn
-        conn = sqlite3.connect(self._db_path_str, check_same_thread=False)
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
+        if conn is None:
+            conn = sqlite3.connect(self._db_path_str, check_same_thread=False)
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            self._local.conn = conn
         return conn
 
     def _close_if_needed(self, conn: sqlite3.Connection) -> None:
-        if self._memory_conn is None:
+        del conn
+
+    def close(self) -> None:
+        if self._memory_conn is not None:
+            self._memory_conn.close()
+            self._memory_conn = None
+            return
+        conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
+        if conn is not None:
             conn.close()
+            self._local.conn = None
 
     def _init_schema(self) -> None:
         with self._lock:

@@ -217,9 +217,9 @@ class DocumentIndexer:
                             reused += 1
                             continue
 
-                        roles = self._read_acl(resolved)
+                        roles = self._parse_acl_bytes(acl_content)
                         try:
-                            chunks = self._extract_chunks(resolved, document_id, roles)
+                            chunks = self._extract_chunks(resolved, document_id, roles, raw_bytes=content)
                         except (OSError, ValueError, fitz.FileDataError):
                             skipped += 1
                             seen_ids.discard(document_id)
@@ -264,29 +264,64 @@ class DocumentIndexer:
                 self._close_if_needed(conn)
 
     @staticmethod
-    def _read_acl(path: Path) -> frozenset[str]:
-        """Read an administrator-managed adjacent ACL; missing/invalid ACL denies retrieval."""
-        acl_path = path.with_suffix(path.suffix + ".acl.json")
+    def _parse_acl_bytes(acl_bytes: bytes) -> frozenset[str]:
+        """Parse an administrator-managed adjacent ACL; missing/invalid ACL denies retrieval."""
+        if not acl_bytes:
+            return frozenset()
         try:
-            content = json.loads(acl_path.read_text(encoding="utf-8"))
+            content = json.loads(acl_bytes.decode("utf-8"))
             roles = content["allowed_roles"]
-        except (OSError, ValueError, KeyError, TypeError):
+        except (UnicodeDecodeError, ValueError, KeyError, TypeError):
             return frozenset()
         if not isinstance(roles, list) or not all(isinstance(role, str) and role for role in roles):
             return frozenset()
         return frozenset(roles)
 
-    def _extract_chunks(self, path: Path, document_id: str, roles: frozenset[str]) -> list[DocumentChunk]:
+    @classmethod
+    def _read_acl(cls, path: Path) -> frozenset[str]:
+        """Read an administrator-managed adjacent ACL; missing/invalid ACL denies retrieval."""
+        acl_path = path.with_suffix(path.suffix + ".acl.json")
+        try:
+            return cls._parse_acl_bytes(acl_path.read_bytes())
+        except OSError:
+            return frozenset()
+
+    def _extract_chunks(
+        self,
+        path: Path,
+        document_id: str,
+        roles: frozenset[str],
+        raw_bytes: bytes | None = None,
+    ) -> list[DocumentChunk]:
         if path.suffix.lower() == ".pdf":
-            with fitz.open(path) as pdf:
-                pages = [(page.number + 1, page.get_text("text")) for page in pdf]
+            if raw_bytes is not None:
+                with fitz.open(stream=raw_bytes, filetype="pdf") as pdf:
+                    pages = [(page.number + 1, page.get_text("text")) for page in pdf]
+            else:
+                with fitz.open(path) as pdf:
+                    pages = [(page.number + 1, page.get_text("text")) for page in pdf]
         else:
-            pages = [(None, path.read_text(encoding="utf-8", errors="replace"))]
+            text_content = (
+                raw_bytes.decode("utf-8", errors="replace")
+                if raw_bytes is not None
+                else path.read_text(encoding="utf-8", errors="replace")
+            )
+            pages = [(None, text_content)]
         chunks: list[DocumentChunk] = []
         for page, content in pages:
             for part in self._split(content):
                 chunks.append(DocumentChunk(document_id, path.name, page, part, roles))
         return chunks
+
+    def close(self) -> None:
+        if self._memory_conn is not None:
+            self._memory_conn.close()
+            self._memory_conn = None
+            return
+        conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
+        if conn is not None:
+            conn.close()
+            self._local.conn = None
 
     def _split(self, content: str) -> list[str]:
         normalized = " ".join(content.split())
