@@ -347,14 +347,14 @@ class ConversationStore:
                 ]
                 if not expired_ids:
                     return 0
-                placeholders = ",".join("?" for _ in expired_ids)
-                conn.execute(
-                    f"DELETE FROM conversation_messages WHERE conversation_id IN ({placeholders})",
-                    expired_ids,
+                id_params = [(cid,) for cid in expired_ids]
+                conn.executemany(
+                    "DELETE FROM conversation_messages WHERE conversation_id = ?",
+                    id_params,
                 )
-                conn.execute(
-                    f"DELETE FROM conversations WHERE conversation_id IN ({placeholders})",
-                    expired_ids,
+                conn.executemany(
+                    "DELETE FROM conversations WHERE conversation_id = ?",
+                    id_params,
                 )
                 conn.commit()
                 return len(expired_ids)

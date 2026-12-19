@@ -16,7 +16,8 @@ from app.cache import BoundedTTLCache
 from app.documents.models import DocumentChunk, IndexingReport, SearchResult, SourceCitation
 
 SUPPORTED_SUFFIXES = frozenset({".pdf", ".txt", ".md", ".markdown"})
-TOKEN_PATTERN = re.compile(r"[\w-]+", re.UNICODE)
+TOKEN_PATTERN = re.compile(r"[\w-]{1,64}", re.UNICODE)
+MAX_FTS_QUERY_TOKENS = 16
 
 
 class DocumentRootError(ValueError):
@@ -24,11 +25,14 @@ class DocumentRootError(ValueError):
 
 
 def _tokens(value: str) -> list[str]:
-    return [item.lower() for item in TOKEN_PATTERN.findall(value) if item]
+    cleaned = value.replace("\x00", " ")
+    return [item.lower() for item in TOKEN_PATTERN.findall(cleaned) if item]
 
 
-def _build_fts_query(query: str) -> str:
-    """Convert raw user text into a sanitized FTS5 OR query immune to syntax errors."""
+def _build_fts_query(query: str, max_tokens: int = MAX_FTS_QUERY_TOKENS) -> str:
+    """Convert raw user text into a bounded, sanitized FTS5 OR query immune to syntax/operator injection."""
+    if not query:
+        return ""
     seen: set[str] = set()
     terms: list[str] = []
     for token in _tokens(query):
@@ -36,6 +40,8 @@ def _build_fts_query(query: str) -> str:
             seen.add(token)
             escaped = token.replace('"', '""')
             terms.append(f'"{escaped}"')
+            if len(terms) >= max_tokens:
+                break
     return " OR ".join(terms)
 
 
@@ -377,6 +383,8 @@ class DocumentIndexer:
             conn = self._connect()
             try:
                 rows = conn.execute(sql, [fts_query, *roles, bounded_limit]).fetchall()
+            except sqlite3.OperationalError:
+                return []
             finally:
                 self._close_if_needed(conn)
 

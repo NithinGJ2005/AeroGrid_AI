@@ -18,6 +18,7 @@ class QueryDefinition:
     statement: str
     parameter_model: Type[BaseModel]
     required_permission: str = "database:read"
+    context_parameters: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         # Catalog entries are code-reviewed, static, and strictly read-only.

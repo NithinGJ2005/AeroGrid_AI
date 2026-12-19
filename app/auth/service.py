@@ -20,6 +20,7 @@ class Identity:
     subject: str
     roles: frozenset[str]
     permissions: frozenset[str]
+    department: str | None = None
 
 
 class Authenticator(Protocol):
