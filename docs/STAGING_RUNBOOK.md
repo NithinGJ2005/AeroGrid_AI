@@ -29,7 +29,7 @@ The application does not use direct host path writes for mutable state; all pers
 
 | Storage Asset | Container Path | Volume / Mount Type | Host Live Location / Access Method | Ownership & Permissions |
 | :--- | :--- | :--- | :--- | :--- |
-| **Authentication DB** | `/data/auth/auth.sqlite3` | Named Volume `auth_data` | Managed Docker volume (`docker compose -p intranet-assistant --env-file .env.staging -f docker-compose.yml cp app:/data/auth/...`) | `10001:10001`, `0600` |
+| **PostgreSQL + pgvector DB** | `/var/lib/postgresql/data` | Named Volume `postgres_data` | Managed Docker volume (`docker compose -p intranet-assistant --env-file .env.staging -f docker-compose.yml exec postgres pg_dump ...`) | `postgres:postgres`, `0700` |
 | **Audit Log Sink** | `/var/log/app/audit.jsonl` | Named Volume `audit_data` | Managed Docker volume (`docker compose -p intranet-assistant --env-file .env.staging -f docker-compose.yml cp app:/var/log/app/...`) | `10001:10001`, `0600` |
 | **Document Repository** | `/data/documents` | Bind Mount (`:ro`) | Host path `/opt/intranet-assistant/data/documents` | `root:root`, `0644` (read-only) |
 | **Approver Configuration** | `/etc/intranet-assistant/authorized_approvers.json` | Bind Mount (`:ro`) | Host path `/opt/intranet-assistant/deploy/authorized_approvers.json` | `root:root`, `0644` (read-only) |
@@ -146,7 +146,6 @@ SECRET_KEY=<GENERATE_FRESH_SECRET_DO_NOT_COMMIT>
 ENABLE_DEVELOPMENT_AUTH=false
 AUTH_MODE=local
 AUTH_AUDIENCE=enterprise-intranet-assistant
-AUTH_DB_PATH=/data/auth/auth.sqlite3
 PASSWORD_HASH_ITERATIONS=600000
 
 # Approved Staging Origins (MUST be HTTPS; zero localhost entries)
@@ -157,7 +156,7 @@ AUDIT_LOG_PATH=/var/log/app/audit.jsonl
 AUDIT_RETENTION_DAYS=365
 
 # Internal Database & Document Roots
-DATABASE_URL=sqlite:///./sample_db.sqlite3
+DATABASE_URL=postgresql+psycopg://aerogrid:<url-safe-password>@postgres:5432/aerogrid
 DATABASE_READ_ONLY=true
 DATABASE_QUERY_TIMEOUT_SECONDS=10
 DATABASE_MAX_RESULT_ROWS=100
@@ -342,7 +341,7 @@ docker compose -p intranet-assistant --env-file .env.staging -f docker-compose.y
 ### 5.1 Secure Staging Account Provisioning (Zero Argv Exposure & Role Validation)
 Credentials must **never appear in process command-line arguments** (`sys.argv`), where they are visible via `ps aux` or `/proc/<pid>/cmdline`. Instead, pass credentials securely via standard input.
 
-Furthermore, **roles are validated before calling `SqliteAuthStore.create_user`**:
+Furthermore, **roles are validated before calling `AccountStore.create_user`**:
 - **Supported Ordinary Roles**: `employee`, `engineer`, `hr`, `analyst`.
 - **Administrative Role Protection**: Attempting to provision an `admin` user through this ordinary test workflow is **strictly rejected** to prevent accidental privilege escalation.
 - **Unsupported Roles**: Any invalid or unrecognized role is rejected before modifying the database.
@@ -373,18 +372,19 @@ if role not in ALLOWED_TEST_ROLES:
 
 json.dump({"username": username, "password": password, "role": role}, sys.stdout)
 ' | docker compose -p intranet-assistant --env-file .env.staging -f docker-compose.yml exec -T app python3 -c '
-import json, sys
-from app.auth.accounts import SqliteAuthStore
+import json, os, sys
+from app.auth.accounts import AccountStore
 
 creds = json.load(sys.stdin)
 username = creds["username"].strip()
 password = creds["password"]
 role = creds["role"].strip().lower()
+db_url = os.environ["DATABASE_URL"]
 
 # Server-side role validation before invoking account store
 ALLOWED_TEST_ROLES = {"employee", "engineer", "hr", "analyst"}
 if role == "admin":
-    store = SqliteAuthStore(db_path="/data/auth/auth.sqlite3", is_production=True, iterations=600000)
+    store = AccountStore(database_url=db_url, is_production=True, iterations=600000)
     store.record_admin_audit(
         actor="ordinary_staging_provisioning",
         action="user_created",
@@ -394,7 +394,7 @@ if role == "admin":
     )
     sys.exit("ERROR: Accidental admin provisioning prevented. The \"admin\" role cannot be assigned through ordinary staging test-account provisioning. Refer to Section 5.1.1 for privileged administrator provisioning.")
 if role not in ALLOWED_TEST_ROLES:
-    store = SqliteAuthStore(db_path="/data/auth/auth.sqlite3", is_production=True, iterations=600000)
+    store = AccountStore(database_url=db_url, is_production=True, iterations=600000)
     store.record_admin_audit(
         actor="ordinary_staging_provisioning",
         action="user_created",
@@ -408,7 +408,7 @@ if role not in ALLOWED_TEST_ROLES:
 role_label = role.capitalize()
 full_name = f"Staging {role_label}"
 
-store = SqliteAuthStore(db_path="/data/auth/auth.sqlite3", is_production=True, iterations=600000)
+store = AccountStore(database_url=db_url, is_production=True, iterations=600000)
 store.create_user(username=username, password=password, full_name=full_name, roles=[role])
 print(f"Provisioned temporary staging user: {username} with role: {role}")
 '
@@ -460,7 +460,7 @@ The `admin` role grants privileged diagnostics, audit log inspection, and user m
            2. The formal CAB/Security approval reference (e.g., `CAB-APP-202610-092` or `SEC-APPR-202610-101`).
            3. The signed change ticket / CAB meeting minutes document confirming authorization.
            4. The exact UTC timestamp, operator kernel `loginuid`, and authorized approver username.
-           5. The durable audit records in SQLite `admin_audit_events` and `/var/log/app/audit.jsonl`.
+           5. The durable audit records in PostgreSQL `admin_audit_events` and `/var/log/app/audit.jsonl`.
          - **Explicit Declaration of Air-Gapped Architectural Limitation**: In an air-gapped staging enclave without live IdP or PKI infrastructure, the local software execution environment **cannot technically authenticate an approver or validate a remote digital signature**. It enforces role authorization gates, supplementary reference format validation, and operator attestation. Cryptographic non-repudiation is NOT claimed.
          - **Attestation & Blocking**: Failed, unverifiable, or missing approval immediately blocks account provisioning and logs a denied audit event.
 3. **Comprehensive Durable Audit Event Recording, Transactional Atomicity & Integrity Scope**:
@@ -476,9 +476,9 @@ The `admin` role grants privileged diagnostics, audit log inspection, and user m
    - **JSONL Audit Logging Integrity & Tamper-Resistance Boundaries**:
      - **Not Inherently Tamper-Proof**: Flat-file append logs (`/var/log/app/audit.jsonl`) are **NOT inherently tamper-proof merely because entries are appended**. A root process or privileged storage administrator could alter, truncate, or delete local flat files. True enterprise non-repudiation requires immutable write-once media (WORM), filesystem immutable attributes (`chattr +a`), or real-time remote cryptographically signed SIEM forwarding.
      - **Fail-Closed Error Policy**: Logging failures in `JsonlAuditSink` (such as disk quota exceeded or permission denials) raise an exception immediately and fail closed; logging errors are NEVER silently swallowed or bypassed.
-     - **Transactional Boundary**: Because `JsonlAuditSink` writes to the filesystem outside SQLite, it cannot participate in SQLite's ACID transaction rollback. If a database transaction rolls back, database records are reverted, while filesystem JSONL append entries remain preserved for forensic auditing.
+     - **Transactional Boundary**: Because `JsonlAuditSink` writes to the filesystem outside PostgreSQL, it cannot participate in PostgreSQL's ACID transaction rollback. If a database transaction rolls back, database records are reverted, while filesystem JSONL append entries remain preserved for forensic auditing.
    - **Exclusion of Sensitive Credentials**: Plaintext passwords, password hashes, salts, and session tokens are strictly excluded from audit details and logs.
-   - **Audit Storage & Integrity Boundary**: Audit records are stored in `/data/auth/auth.sqlite3` (`admin_audit_events` table) and `/var/log/app/audit.jsonl` within isolated Docker named volumes (`auth_data`, `audit_data`) protected by `0600` permissions and non-root execution. Cryptographic non-repudiation is NOT claimed for local storage alone.
+   - **Audit Storage & Integrity Boundary**: Audit records are stored in PostgreSQL (`admin_audit_events` table, volume `postgres_data`) and `/var/log/app/audit.jsonl` (volume `audit_data`) protected by strict permissions and non-root execution. Cryptographic non-repudiation is NOT claimed for local storage alone.
 
 ```bash
 # Disable shell tracing to prevent command/secret echoing
@@ -647,9 +647,9 @@ else:
 json.dump({"username": username, "password": password, "role": "admin", "ticket": ticket, "approval_ref": approval_ref, "operator": operator, "independent_approver": independent_approver, "manual_attestation": manual_attestation}, sys.stdout)
 ' | docker compose -p intranet-assistant --env-file .env.staging -f docker-compose.yml exec -T app python3 -c '
 import json, os, sys
-from app.auth.accounts import SqliteAuthStore
+from app.auth.accounts import AccountStore
 
-store = SqliteAuthStore(db_path="/data/auth/auth.sqlite3", is_production=True, iterations=600000)
+store = AccountStore(database_url=os.environ["DATABASE_URL"], is_production=True, iterations=600000)
 
 try:
     creds = json.load(sys.stdin)
@@ -849,42 +849,30 @@ unset SESSION_COOKIE CSRF_COOKIE LOGIN_OUT
 
 ---
 
-## 6. Reproducible Rollback Runbook with SQLite WAL Handling
+## 6. Reproducible Rollback Runbook with PostgreSQL `pg_dump`
 
-Because `sqlite3` CLI binary is not bundled in the minimal container image, use Python's built-in `sqlite3.Connection.backup()` API for consistent online WAL backups:
+Use PostgreSQL's native `pg_dump` (custom format) for consistent online transactional backups without locking readers or writers:
 
 ### 6.1 Online Atomic Backup & Exact Path Recording
-Before upgrading the stack, execute a WAL checkpoint, create an atomic snapshot, and record the exact verified path:
+Before upgrading the stack, capture a consistent custom-format dump and record its path:
 ```bash
 BACKUP_DIR="/opt/backups"
 sudo mkdir -p "${BACKUP_DIR}"
-SNAPSHOT_PATH="${BACKUP_DIR}/auth.sqlite3.snapshot.$(date +%Y%m%d_%H%M%S)"
+SNAPSHOT_PATH="${BACKUP_DIR}/aerogrid.pgdump.$(date +%Y%m%d_%H%M%S)"
 
-# Execute WAL checkpoint and online backup using Python standard library
-docker compose -p intranet-assistant --env-file .env.staging -f docker-compose.yml exec -T app python3 -c '
-import sqlite3
-src = sqlite3.connect("/data/auth/auth.sqlite3")
-src.execute("PRAGMA wal_checkpoint(TRUNCATE);")
-dst = sqlite3.connect("/data/auth/auth.sqlite3.snapshot")
-with dst:
-    src.backup(dst)
-dst.close()
-src.close()
-print("Consistent WAL-safe backup created.")
-'
-
-# Copy snapshot out of container volume to host backup directory
-docker compose -p intranet-assistant --env-file .env.staging -f docker-compose.yml cp app:/data/auth/auth.sqlite3.snapshot "${SNAPSHOT_PATH}"
+docker compose -p intranet-assistant --env-file .env.staging -f docker-compose.yml exec -T postgres \
+    pg_dump -U "${POSTGRES_USER:-aerogrid}" -d "${POSTGRES_DB:-aerogrid}" -Fc \
+    | sudo tee "${SNAPSHOT_PATH}" >/dev/null
 echo "${SNAPSHOT_PATH}" | sudo tee "${BACKUP_DIR}/latest_verified_snapshot.txt"
 sudo chmod 0600 "${SNAPSHOT_PATH}"
 ```
 
 ### 6.2 Service-Stopped Rollback Execution
-If an upgrade fails, restore using the exact recorded snapshot path:
-1. **Stop Services Immediately**:
+If an upgrade fails, restore using the exact recorded dump path:
+1. **Stop App Service (Keep PostgreSQL Running)**:
    ```bash
    cd /opt/intranet-assistant/deploy
-   docker compose -p intranet-assistant --env-file .env.staging -f docker-compose.yml down
+   docker compose -p intranet-assistant --env-file .env.staging -f docker-compose.yml stop app reverse-proxy
    ```
 
 2. **Roll Back to Explicit Container Image**:
@@ -893,8 +881,7 @@ If an upgrade fails, restore using the exact recorded snapshot path:
    sed -i 's/^APP_IMAGE=.*/APP_IMAGE=intranet-assistant-app:1.0.0-rc1/' .env.staging
    ```
 
-3. **Restore Database Volume from Verified Snapshot Path**:
-   Restore with application stopped to avoid database locking or corruption. Resolve the exact volume name from Compose and inspect with Docker:
+3. **Restore PostgreSQL Database from Verified Dump**:
    ```bash
    RESTORE_SNAPSHOT=$(cat /opt/backups/latest_verified_snapshot.txt)
    if [ ! -f "${RESTORE_SNAPSHOT}" ]; then
@@ -902,29 +889,9 @@ If an upgrade fails, restore using the exact recorded snapshot path:
        exit 1
    fi
 
-   AUTH_VOLUME=$(docker compose -p intranet-assistant --env-file .env.staging -f docker-compose.yml config --volumes | grep auth_data)
-   FULL_VOLUME_NAME=$(docker volume ls -q --filter "name=${AUTH_VOLUME:-auth_data}" | head -n1)
-   if [ -z "${FULL_VOLUME_NAME}" ]; then
-       FULL_VOLUME_NAME="intranet-assistant_auth_data"
-   fi
-
-   # Verify volume existence via Docker inspection before restoring
-   if ! docker volume inspect "${FULL_VOLUME_NAME}" >/dev/null 2>&1; then
-       echo "FATAL: Volume '${FULL_VOLUME_NAME}' does not exist on Docker engine!" >&2
-       exit 1
-   fi
-
-   # Run maintenance container to clean stale WAL/SHM and copy snapshot into the volume
-   docker run --rm \
-       -v "${FULL_VOLUME_NAME}":/data/auth \
-       -v /opt/backups:/backups:ro \
-       busybox sh -c "
-       rm -f /data/auth/auth.sqlite3-wal /data/auth/auth.sqlite3-shm
-       cp '/backups/$(basename "${RESTORE_SNAPSHOT}")' /data/auth/auth.sqlite3
-       chown -R 10001:10001 /data/auth
-       chmod 0600 /data/auth/auth.sqlite3
-       echo 'Database snapshot restored to auth_data volume.'
-       "
+   docker compose -p intranet-assistant --env-file .env.staging -f docker-compose.yml exec -T postgres \
+       pg_restore -U "${POSTGRES_USER:-aerogrid}" -d "${POSTGRES_DB:-aerogrid}" --clean --if-exists --no-owner \
+       < "${RESTORE_SNAPSHOT}"
    ```
 
 4. **Restart Stack**:
