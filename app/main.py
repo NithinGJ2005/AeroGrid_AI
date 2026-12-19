@@ -647,7 +647,7 @@ def create_app(
                         account = account_store.get_user(u["username"])
                         break
             if not account:
-                account = account_store.get_user("bob.smith")
+                account = account_store.get_user("alice.employee")
 
             payload = {
                 "sub": account.username,

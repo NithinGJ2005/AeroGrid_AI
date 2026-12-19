@@ -1312,7 +1312,7 @@ function App() {
           h("label", { style: { display: "block", fontSize: "12px", color: "var(--text-secondary)", marginBottom: "4px" } }, "Username / Corporate ID"),
           h("input", {
             type: "text",
-            placeholder: "e.g. alice.chen, david.miller, bob.smith",
+            placeholder: "e.g. alice.employee, bob.engineer, carol.hr",
             value: loginUsername,
             onChange: e => setLoginUsername(e.target.value),
             style: {

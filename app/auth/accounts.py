@@ -36,13 +36,13 @@ DEFAULT_DEV_DEMO_ACCOUNTS: list[dict[str, Any]] = []
 
 
 def get_default_dev_demo_accounts() -> list[dict[str, Any]]:
-    """Return development demo accounts strictly from explicit environment variables (no fallback literals)."""
+    """Return development demo accounts aligned with employees.sub from explicit env vars (no fallback literals)."""
     candidates = [
-        {"username": "alice.chen", "label": "Alice Chen (Engineer)", "roles": ["engineer"], "full_name": "Alice Chen", "password": os.environ.get("DEV_DEMO_PASSWORD_ALICE")},
-        {"username": "david.miller", "label": "David Miller (HR)", "roles": ["hr"], "full_name": "David Miller", "password": os.environ.get("DEV_DEMO_PASSWORD_DAVID")},
-        {"username": "bob.smith", "label": "Bob Smith (Employee)", "roles": ["employee"], "full_name": "Bob Smith", "password": os.environ.get("DEV_DEMO_PASSWORD_BOB")},
-        {"username": "emma.watson", "label": "Emma Watson (Analyst)", "roles": ["analyst"], "full_name": "Emma Watson", "password": os.environ.get("DEV_DEMO_PASSWORD_EMMA")},
-        {"username": "admin.system", "label": "Admin (Security)", "roles": ["admin"], "full_name": "Security Administrator", "password": os.environ.get("DEV_DEMO_ADMIN_PASSWORD")},
+        {"username": "alice.employee", "label": "Alice Rivera (Employee)", "roles": ["employee"], "full_name": "Alice Rivera", "department_code": "OPS", "password": os.environ.get("DEV_DEMO_PASSWORD_ALICE")},
+        {"username": "bob.engineer", "label": "Bob Chen (Engineer)", "roles": ["engineer"], "full_name": "Bob Chen", "department_code": "ENG", "password": os.environ.get("DEV_DEMO_PASSWORD_BOB")},
+        {"username": "carol.hr", "label": "Carol Patel (HR)", "roles": ["hr"], "full_name": "Carol Patel", "department_code": "HR", "password": os.environ.get("DEV_DEMO_PASSWORD_CAROL") or os.environ.get("DEV_DEMO_PASSWORD_DAVID")},
+        {"username": "dave.analyst", "label": "Dave Kim (Analyst)", "roles": ["analyst"], "full_name": "Dave Kim", "department_code": "FIN", "password": os.environ.get("DEV_DEMO_PASSWORD_DAVE") or os.environ.get("DEV_DEMO_PASSWORD_EMMA")},
+        {"username": "admin.root", "label": "Morgan Vance (Security Admin)", "roles": ["admin"], "full_name": "Morgan Vance", "department_code": "SEC", "password": os.environ.get("DEV_DEMO_ADMIN_PASSWORD")},
     ]
     return [item for item in candidates if item["password"]]
 
