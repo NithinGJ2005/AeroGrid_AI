@@ -1,0 +1,35 @@
+repos:
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.25.1
+    hooks:
+      - id: gitleaks
+        args: ["--config", ".gitleaks.toml"]
+
+  - repo: https://github.com/Yelp/detect-secrets
+    rev: v1.5.0
+    hooks:
+      - id: detect-secrets
+        args:
+          - "--baseline"
+          - ".secrets.baseline"
+          - "--exclude-files"
+          - "^(app/static/vendor/|frontend/.*/(package-lock\\.json|pnpm-lock\\.yaml)|data/|models/)"
+
+  - repo: https://github.com/PyCQA/bandit
+    rev: 1.9.4
+    hooks:
+      - id: bandit
+        args: ["-c", "pyproject.toml", "-r", "app", "deploy", "scripts", "--severity-level", "medium", "--confidence-level", "medium"]
+
+  - repo: local
+    hooks:
+      - id: aerogrid-ast-secret-audit
+        name: AeroGrid offline AST secret audit
+        entry: python scripts/audit_hardcoded_secrets.py
+        language: system
+        pass_filenames: false
+      - id: aerogrid-ast-sql-audit
+        name: AeroGrid offline AST SQL entry-point audit
+        entry: python scripts/audit_sql_entrypoints.py
+        language: system
+        pass_filenames: false

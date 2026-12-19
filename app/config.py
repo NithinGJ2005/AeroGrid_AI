@@ -61,9 +61,9 @@ def _read_secret_file(path: Path | None) -> str | None:
 
 
 def _default_dev_demo_accounts() -> list[dict[str, Any]]:
-    from app.auth.accounts import DEFAULT_DEV_DEMO_ACCOUNTS
+    from app.auth.accounts import get_default_dev_demo_accounts
 
-    return [dict(item) for item in DEFAULT_DEV_DEMO_ACCOUNTS]
+    return get_default_dev_demo_accounts()
 
 
 class Settings(BaseSettings):

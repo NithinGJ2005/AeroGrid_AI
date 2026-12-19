@@ -29,13 +29,19 @@ DEFAULT_ITERATIONS = 600_000
 LOCKOUT_ATTEMPTS = 5
 LOCKOUT_DURATION_SECONDS = 900.0  # 15 minutes
 
-DEFAULT_DEV_DEMO_ACCOUNTS: list[dict[str, Any]] = [
-    {"username": "alice.chen", "label": "Alice Chen (Engineer)", "roles": ["engineer"], "full_name": "Alice Chen", "password": os.environ.get("DEV_DEMO_PASSWORD_ALICE", "EngineeringLead2026!")},
-    {"username": "david.miller", "label": "David Miller (HR)", "roles": ["hr"], "full_name": "David Miller", "password": os.environ.get("DEV_DEMO_PASSWORD_DAVID", "HRPartner2026!")},
-    {"username": "bob.smith", "label": "Bob Smith (Employee)", "roles": ["employee"], "full_name": "Bob Smith", "password": os.environ.get("DEV_DEMO_PASSWORD_BOB", "StaffEngineer2026!")},
-    {"username": "emma.watson", "label": "Emma Watson (Analyst)", "roles": ["analyst"], "full_name": "Emma Watson", "password": os.environ.get("DEV_DEMO_PASSWORD_EMMA", "FinanceAnalyst2026!")},
-    {"username": "admin.system", "label": "Admin (Security)", "roles": ["admin"], "full_name": "Security Administrator", "password": os.environ.get("DEV_DEMO_ADMIN_PASSWORD", "AdminSecurity2026!")},
-]
+DEFAULT_DEV_DEMO_ACCOUNTS: list[dict[str, Any]] = []
+
+
+def get_default_dev_demo_accounts() -> list[dict[str, Any]]:
+    """Return development demo accounts strictly from explicit environment variables (no fallback literals)."""
+    candidates = [
+        {"username": "alice.chen", "label": "Alice Chen (Engineer)", "roles": ["engineer"], "full_name": "Alice Chen", "password": os.environ.get("DEV_DEMO_PASSWORD_ALICE")},
+        {"username": "david.miller", "label": "David Miller (HR)", "roles": ["hr"], "full_name": "David Miller", "password": os.environ.get("DEV_DEMO_PASSWORD_DAVID")},
+        {"username": "bob.smith", "label": "Bob Smith (Employee)", "roles": ["employee"], "full_name": "Bob Smith", "password": os.environ.get("DEV_DEMO_PASSWORD_BOB")},
+        {"username": "emma.watson", "label": "Emma Watson (Analyst)", "roles": ["analyst"], "full_name": "Emma Watson", "password": os.environ.get("DEV_DEMO_PASSWORD_EMMA")},
+        {"username": "admin.system", "label": "Admin (Security)", "roles": ["admin"], "full_name": "Security Administrator", "password": os.environ.get("DEV_DEMO_ADMIN_PASSWORD")},
+    ]
+    return [item for item in candidates if item["password"]]
 
 
 @dataclass
@@ -692,7 +698,7 @@ class SqliteAuthStore:
         self.is_production = is_production
         self.iterations = iterations
         if demo_accounts is None:
-            self.demo_accounts = [] if is_production else list(DEFAULT_DEV_DEMO_ACCOUNTS)
+            self.demo_accounts = [] if is_production else get_default_dev_demo_accounts()
         else:
             self.demo_accounts = [] if is_production else list(demo_accounts)
         self._lock = threading.Lock()

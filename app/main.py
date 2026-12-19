@@ -293,6 +293,30 @@ def create_app(
                 max_result_rows=settings.database_max_result_rows,
                 timeout_seconds=settings.database_query_timeout_seconds,
             )
+            if settings.db_catalog == "enterprise" and hasattr(app.state.authenticator, "_department_lookup"):
+                from sqlalchemy import text as sa_text
+                from app.cache import BoundedTTLCache
+
+                dept_cache: BoundedTTLCache[str, str] = BoundedTTLCache(max_size=512, ttl_seconds=60.0)
+
+                def _lookup_department(subject: str) -> str | None:
+                    cached = dept_cache.get(subject)
+                    if cached is not None:
+                        return cached
+                    try:
+                        with engine.connect() as conn:
+                            row = conn.execute(
+                                sa_text("SELECT department_code FROM employees WHERE sub = :sub LIMIT 1"),
+                                {"sub": subject},
+                            ).fetchone()
+                    except Exception:
+                        return None
+                    if row and row[0]:
+                        dept_cache.set(subject, str(row[0]))
+                        return str(row[0])
+                    return None
+
+                app.state.authenticator._department_lookup = _lookup_department
         except Exception:
             logger.warning("database_service_init_failed", exc_info=True)
             app.state.database_service = None

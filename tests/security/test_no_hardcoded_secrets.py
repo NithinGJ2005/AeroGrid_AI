@@ -73,10 +73,9 @@ def test_no_embedded_jwts_private_keys_or_shell_fallbacks_in_production_paths() 
     critical = [f for f in report["findings"] if f["kind"] in critical_kinds]
     assert critical == [], f"Unexpected critical secret findings:\n{json.dumps(critical, indent=2)}"
 
-    # Only the single dev-only DEFAULT_DEV_DEMO_ACCOUNTS module may carry fallback dev passwords.
+    # Zero hardcoded password/secret fallback literals anywhere in app/, deploy/, scripts/, .env.example.
     non_demo = [
         f for f in report["findings"]
-        if not (f["file"] == "app/auth/accounts.py" and f["symbol"].startswith("DEV_DEMO_"))
-        and not (f["file"] == "app/config.py" and f["symbol"] == "dev_demo_accounts")
+        if not (f["file"] == "app/config.py" and f["symbol"] == "dev_demo_accounts")
     ]
     assert non_demo == [], f"Unexpected secret fallback findings:\n{json.dumps(non_demo, indent=2)}"

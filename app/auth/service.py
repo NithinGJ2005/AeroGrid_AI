@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -41,7 +42,9 @@ def _identity_from_claims(claims: dict[str, Any], settings: Settings) -> Identit
     permissions = frozenset(
         permission for role in roles for permission in settings.role_permission_map.get(role, [])
     )
-    return Identity(subject=subject, roles=roles, permissions=permissions)
+    raw_dept = claims.get("department")
+    department = raw_dept.strip() if isinstance(raw_dept, str) and raw_dept.strip() else None
+    return Identity(subject=subject, roles=roles, permissions=permissions, department=department)
 
 
 class DevelopmentTokenAuthenticator:
@@ -112,6 +115,7 @@ class LocalAccountAuthenticator:
         settings: Settings,
         account_store: Any = None,
         revocation_store: Any = None,
+        department_lookup: Callable[[str], str | None] | None = None,
     ) -> None:
         self._key = settings.secret_key.get_secret_value()
         self._dev_key = (
@@ -123,6 +127,7 @@ class LocalAccountAuthenticator:
         self._settings = settings
         self._account_store = account_store
         self._revocation_store = revocation_store
+        self._department_lookup = department_lookup
 
     def authenticate(self, token: str) -> Identity:
         try:
@@ -180,18 +185,23 @@ class LocalAccountAuthenticator:
         permissions = frozenset(
             permission for role in roles for permission in self._settings.role_permission_map.get(role, [])
         )
-        return Identity(subject=subject, roles=roles, permissions=permissions)
+        raw_dept = claims.get("department") or getattr(account, "department", None)
+        department = raw_dept.strip() if isinstance(raw_dept, str) and raw_dept.strip() else None
+        if department is None and self._department_lookup is not None:
+            department = self._department_lookup(subject)
+        return Identity(subject=subject, roles=roles, permissions=permissions, department=department)
 
 
 def build_authenticator(
     settings: Settings,
     account_store: Any = None,
     revocation_store: Any = None,
+    department_lookup: Callable[[str], str | None] | None = None,
 ) -> Authenticator:
     if settings.auth_mode is AuthMode.DEVELOPMENT:
         return DevelopmentTokenAuthenticator(settings)
     if settings.auth_mode is AuthMode.LOCAL:
-        return LocalAccountAuthenticator(settings, account_store, revocation_store)
+        return LocalAccountAuthenticator(settings, account_store, revocation_store, department_lookup)
     return OIDCAuthenticator(settings)
 
 
