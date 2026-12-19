@@ -313,11 +313,11 @@ def _execute_tool_step(state: AssistantState, tool_registry: MCPToolRegistry) ->
             if qid == "directory.by_department":
                 dept = tool_args.get("parameters", {}).get("department", "")
                 tool_traces.append(
-                    f"Executed approved query directory.by_department on internal SQLite database "
+                    f"Executed approved query directory.by_department on internal PostgreSQL database "
                     f"(department: '{dept}', source: employee_directory table)"
                 )
             else:
-                tool_traces.append(f"Executed approved catalog query '{qid}' on internal SQLite database")
+                tool_traces.append(f"Executed approved catalog query '{qid}' on internal PostgreSQL database")
         elif tool_name == "search_documents":
             q = tool_args.get("query", "")
             tool_traces.append(f"Scanned internal documents for '{q}'")

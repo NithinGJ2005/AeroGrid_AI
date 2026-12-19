@@ -23,7 +23,12 @@ from app.auth.accounts import AccountStore, SessionRevocationStore
 from app.auth.service import Identity, bearer_token, build_authenticator
 from app.config import Environment, Settings, get_settings
 from app.db.catalog import ENTERPRISE_QUERY_CATALOG, SAMPLE_QUERY_CATALOG
-from app.db.service import DatabaseQueryService, create_read_only_engine
+from app.db.pool import PostgresPool
+from app.db.service import (
+    DatabaseQueryService,
+    create_read_only_async_engine,
+    create_read_only_engine,
+)
 from app.documents.service import DocumentIndexer
 from app.llm.service import InferenceOverloaded, InferenceUnavailable, LocalLLMClient
 from app.logging_config import configure_logging
@@ -192,6 +197,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         conversation_store = getattr(app.state, "conversation_store", None)
         if conversation_store is not None and hasattr(conversation_store, "close"):
             conversation_store.close()
+        ro_async_engine = getattr(app.state, "ro_async_engine", None)
+        if ro_async_engine is not None:
+            await ro_async_engine.dispose()
+        ro_engine = getattr(app.state, "ro_engine", None)
+        if ro_engine is not None:
+            ro_engine.dispose()
+        db_pool = getattr(app.state, "db_pool", None)
+        if db_pool is not None:
+            await db_pool.aclose()
         logger.info("application_stopped")
 
 
@@ -221,16 +235,30 @@ def create_app(
     app.add_middleware(RequestContextMiddleware)
     app.state.settings = settings
     app.state.ready = False
-    app.state.account_store = (
-        account_store
-        if account_store is not None
-        else AccountStore(
-            db_path=settings.auth_db_path,
+
+    db_pool: PostgresPool | None = None
+    if settings.database_url:
+        db_pool = PostgresPool(
+            settings.database_url,
+            pool_size=settings.db_pool_size,
+            max_overflow=settings.db_max_overflow,
+        )
+    app.state.db_pool = db_pool
+    app.state.ro_engine = None
+    app.state.ro_async_engine = None
+
+    if account_store is not None:
+        app.state.account_store = account_store
+    elif db_pool is not None:
+        app.state.account_store = AccountStore(
+            engine=db_pool.sync_engine,
             is_production=(settings.app_env is Environment.PRODUCTION),
             iterations=settings.password_hash_iterations,
             demo_accounts=settings.dev_demo_accounts,
         )
-    )
+    else:
+        raise ValueError("DATABASE_URL must be configured (or pass an explicit account_store).")
+
     app.state.revocation_store = (
         revocation_store
         if revocation_store is not None
@@ -246,48 +274,63 @@ def create_app(
     )
     app.state.audit_sink = audit_sink
 
-    # Initialize Document Indexer (FTS5 default or opt-in hybrid sqlite-vec + ONNX RAG)
+    # Initialize Document Indexer (PostgreSQL pgvector HNSW + tsvector GIN)
     if document_indexer is not None:
         app.state.document_indexer = document_indexer
-    elif settings.rag_backend == "hybrid" and settings.rag_embedding_model_dir and settings.rag_hybrid_index_db_path:
+    elif db_pool is not None and settings.rag_backend == "hybrid" and settings.rag_embedding_model_dir:
         try:
             from app.documents.hybrid import HybridDocumentStore, LocalOnnxEmbedder
 
             embedder = LocalOnnxEmbedder(settings.rag_embedding_model_dir)
-            store = HybridDocumentStore(settings.rag_hybrid_index_db_path, embedder=embedder)
-            app.state.document_indexer = store
+            app.state.document_indexer = HybridDocumentStore(
+                engine=db_pool.sync_engine,
+                async_engine=db_pool.async_engine,
+                embedder=embedder,
+            )
         except Exception:
             logger.warning("hybrid_document_store_init_failed", exc_info=True)
             app.state.document_indexer = None
-    elif settings.document_roots:
+    elif db_pool is not None and settings.rag_backend == "fts":
         try:
-            indexer = DocumentIndexer(
-                roots=settings.document_roots,
-                chunk_size=settings.document_chunk_size,
-                chunk_overlap=settings.document_chunk_overlap,
-                index_db_path=settings.document_index_db_path,
+            from app.documents.hybrid import HybridDocumentStore
+
+            app.state.document_indexer = HybridDocumentStore(
+                engine=db_pool.sync_engine,
+                async_engine=db_pool.async_engine,
+                embedder=None,
             )
-            indexer.reindex()
-            app.state.document_indexer = indexer
         except Exception:
             logger.warning("document_indexer_init_failed", exc_info=True)
             app.state.document_indexer = None
     else:
         app.state.document_indexer = None
 
-    # Initialize Database Service if URL configured or explicitly provided
+    # Initialize Database Service (read-only PostgreSQL pool with RLS session context)
     if database_service is not None:
         app.state.database_service = database_service
     elif settings.database_url:
         try:
-            engine = create_read_only_engine(settings.database_url)
+            ro_dsn = settings.database_read_only_url or settings.database_url
+            ro_engine = create_read_only_engine(
+                ro_dsn,
+                pool_size=settings.db_pool_size,
+                max_overflow=settings.db_max_overflow,
+            )
+            ro_async_engine = create_read_only_async_engine(
+                ro_dsn,
+                pool_size=settings.db_pool_size,
+                max_overflow=settings.db_max_overflow,
+            )
+            app.state.ro_engine = ro_engine
+            app.state.ro_async_engine = ro_async_engine
             selected_catalog = (
                 ENTERPRISE_QUERY_CATALOG
                 if settings.db_catalog == "enterprise"
                 else SAMPLE_QUERY_CATALOG
             )
             app.state.database_service = DatabaseQueryService(
-                engine=engine,
+                engine=ro_engine,
+                async_engine=ro_async_engine,
                 catalog=selected_catalog,
                 audit_sink=audit_sink,
                 max_result_rows=settings.database_max_result_rows,
@@ -304,7 +347,7 @@ def create_app(
                     if cached is not None:
                         return cached
                     try:
-                        with engine.connect() as conn:
+                        with ro_engine.connect() as conn:
                             row = conn.execute(
                                 sa_text("SELECT department_code FROM employees WHERE sub = :sub LIMIT 1"),
                                 {"sub": subject},
@@ -343,17 +386,13 @@ def create_app(
     else:
         app.state.llm_client = None
 
-    # Initialize Conversation Store for per-user multi-turn memory
+    # Initialize Conversation Store (PostgreSQL chat_sessions + messages)
     if conversation_store is not None:
         app.state.conversation_store = conversation_store
+    elif db_pool is not None:
+        app.state.conversation_store = ConversationStore(engine=db_pool.sync_engine)
     else:
-        if settings.conversation_db_path is not None:
-            conv_db_path: Path | str = settings.conversation_db_path
-        elif settings.app_env is Environment.TEST or str(settings.auth_db_path) == ":memory:":
-            conv_db_path = ":memory:"
-        else:
-            conv_db_path = settings.auth_db_path.parent / "conversations.sqlite3"
-        app.state.conversation_store = ConversationStore(conv_db_path)
+        raise ValueError("DATABASE_URL must be configured (or pass an explicit conversation_store).")
 
     # Initialize Intranet Assistant Service
     if app.state.llm_client is not None:

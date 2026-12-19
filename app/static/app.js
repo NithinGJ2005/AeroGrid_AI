@@ -1117,8 +1117,8 @@ function App() {
               h("tr", null,
                 h("td", null, "Classification"),
                 h("td", { style: { color: "var(--status-online)" } },
-                  citationModal.filename && citationModal.filename.includes("sample_db.sqlite3")
-                    ? "Internal / Structured Database (HR Directory)"
+                  citationModal.filename && citationModal.filename.includes("postgresql")
+                    ? "Internal / Structured Database (PostgreSQL)"
                     : "Internal / Confidential"
                 )
               )
@@ -1135,8 +1135,8 @@ function App() {
                 lineHeight: "1.5"
               }
             },
-              citationModal.filename && citationModal.filename.includes("sample_db.sqlite3")
-                ? "Relational database record retrieved from employee_directory table via approved read-only catalog query."
+              citationModal.filename && citationModal.filename.includes("postgresql")
+                ? "Relational database record retrieved from PostgreSQL via approved read-only catalog query."
                 : citationModal.filename === "leave_policy.md"
                   ? "All full-time employees are allocated 25 days of paid time off per calendar year. PTO accrues monthly at a rate of 2.08 days per month. Unused PTO up to a maximum of 5 days can be carried forward."
                   : citationModal.filename === "engineering_handbook.md"

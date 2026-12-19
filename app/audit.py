@@ -45,8 +45,8 @@ class JsonlAuditSink:
        filesystem immutable flags (e.g. Linux 'chattr +a'), or real-time remote SIEM log forwarding.
     2. Fail-Closed Error Policy: Logging failures (disk full, permission denials, I/O errors) raise an
        exception immediately and are NEVER silently caught or bypassed.
-    3. Transactional Isolation: This sink operates outside SQLite ACID transaction boundaries. It does not
-       participate in SQLite rollback. If a database transaction rolls back, database rows are undone, while
+    3. Transactional Isolation: This sink operates outside PostgreSQL ACID transaction boundaries. It does not
+       participate in PostgreSQL rollback. If a database transaction rolls back, database rows are undone, while
        filesystem JSONL append events remain preserved for post-incident forensic investigation.
     """
 

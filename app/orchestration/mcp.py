@@ -270,7 +270,7 @@ class DatabaseQueryMCPTool(BaseMCPTool):
             citations = (
                 SourceCitation(
                     document_id=f"db-{result.query_id}",
-                    filename="sample_db.sqlite3 [table: employee_directory]",
+                    filename=f"postgresql [query: {result.query_id}]",
                     page=None,
                 ),
             )
