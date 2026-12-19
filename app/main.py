@@ -21,6 +21,7 @@ from fastapi.staticfiles import StaticFiles
 from app.audit import InMemoryAuditSink, JsonlAuditSink, new_event
 from app.auth.accounts import AccountStore, SessionRevocationStore
 from app.auth.service import Identity, bearer_token, build_authenticator
+from app.cache import CacheCoordinator
 from app.config import Environment, Settings, get_settings
 from app.db.catalog import ENTERPRISE_QUERY_CATALOG, SAMPLE_QUERY_CATALOG
 from app.db.pool import PostgresPool
@@ -223,6 +224,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         db_pool = getattr(app.state, "db_pool", None)
         if db_pool is not None:
             await db_pool.aclose()
+        for client_attr in ("redis_state_client", "redis_cache_client"):
+            rc = getattr(app.state, client_attr, None)
+            if rc is not None and hasattr(rc, "close"):
+                try:
+                    rc.close()
+                except Exception:
+                    pass
         logger.info("application_stopped")
 
 
@@ -252,6 +260,40 @@ def create_app(
     app.add_middleware(RequestContextMiddleware)
     app.state.settings = settings
     app.state.ready = False
+
+    redis_state_client = None
+    redis_cache_client = None
+    if settings.redis_state_url or settings.redis_cache_url:
+        try:
+            import redis  # type: ignore[import-not-found]
+
+            if settings.redis_state_url:
+                redis_state_client = redis.Redis.from_url(
+                    settings.redis_state_url,
+                    protocol=2,
+                    socket_connect_timeout=settings.redis_connect_timeout_seconds,
+                    socket_timeout=max(settings.redis_socket_timeout_seconds, 1.5),
+                    health_check_interval=30,
+                )
+            if settings.redis_cache_url:
+                redis_cache_client = redis.Redis.from_url(
+                    settings.redis_cache_url,
+                    protocol=2,
+                    socket_connect_timeout=settings.redis_connect_timeout_seconds,
+                    socket_timeout=settings.redis_socket_timeout_seconds,
+                    retry_on_timeout=False,
+                    health_check_interval=30,
+                )
+        except Exception:
+            logger.warning("redis_client_init_failed_failing_closed", exc_info=True)
+            redis_state_client = None
+            redis_cache_client = None
+    app.state.redis_state_client = redis_state_client
+    app.state.redis_cache_client = redis_cache_client
+    app.state.cache_coordinator = CacheCoordinator(
+        state_client=redis_state_client,
+        cache_client=redis_cache_client,
+    )
 
     db_pool: PostgresPool | None = None
     if settings.database_url:
@@ -872,6 +914,9 @@ def create_app(
         if db_svc is not None and hasattr(db_svc, "_cache"):
             dc = db_svc._cache
             caches["database"] = {"hits": dc.hits, "misses": dc.misses, "size": len(dc)}
+        coord: CacheCoordinator | None = getattr(app.state, "cache_coordinator", None)
+        if coord is not None:
+            caches["coordinator"] = coord.status()
 
         llm_client: LocalLLMClient | None = app.state.llm_client
         if llm_client is not None:
