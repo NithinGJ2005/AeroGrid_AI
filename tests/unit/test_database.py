@@ -1,6 +1,6 @@
 import pytest
 from pydantic import BaseModel, Field
-from sqlalchemy import create_engine, text
+from sqlalchemy import Engine, text
 
 from app.audit import InMemoryAuditSink
 from app.auth.service import Identity
@@ -14,25 +14,32 @@ from app.db.service import (
 
 
 class Parameters(BaseModel):
-    kind: str = Field(min_length=1, max_length=20)
+    department: str = Field(min_length=1, max_length=50)
 
 
 @pytest.fixture
-def service():
-    engine = create_engine("sqlite+pysqlite:///:memory:")
-    with engine.begin() as connection:
-        connection.execute(text("CREATE TABLE items (id INTEGER, kind TEXT, name TEXT)"))
+def service(pg_clean: Engine):
+    with pg_clean.begin() as connection:
         connection.execute(
-            text("INSERT INTO items (id, kind, name) VALUES (1, 'public', 'one'), (2, 'public', 'two')")
+            text(
+                """
+                INSERT INTO employee_directory (employee_id, display_name, department) VALUES
+                    ('EMP-001', 'Alice Chen', 'Engineering'),
+                    ('EMP-002', 'Bob Smith', 'Engineering')
+                """
+            )
         )
     catalog = {
-        "items.by_kind": QueryDefinition(
-            identifier="items.by_kind",
-            statement="SELECT id, name FROM items WHERE kind = :kind ORDER BY id",
+        "directory.by_department": QueryDefinition(
+            identifier="directory.by_department",
+            statement=(
+                "SELECT employee_id, display_name FROM employee_directory "
+                "WHERE department = :department ORDER BY employee_id"
+            ),
             parameter_model=Parameters,
         )
     }
-    return DatabaseQueryService(engine, catalog, InMemoryAuditSink(), max_result_rows=1, timeout_seconds=2)
+    return DatabaseQueryService(pg_clean, catalog, InMemoryAuditSink(), max_result_rows=1, timeout_seconds=2)
 
 
 def identity(*permissions: str) -> Identity:
@@ -40,21 +47,21 @@ def identity(*permissions: str) -> Identity:
 
 
 def test_approved_parameterized_query_is_capped(service):
-    result = service.execute("items.by_kind", {"kind": "public"}, identity("database:read"), "request-123")
-    assert result.rows == [{"id": 1, "name": "one"}]
+    result = service.execute("directory.by_department", {"department": "Engineering"}, identity("database:read"), "request-123")
+    assert result.rows == [{"employee_id": "EMP-001", "display_name": "Alice Chen"}]
     assert result.truncated is True
 
 
 def test_unknown_query_is_denied(service):
     with pytest.raises(UnknownQueryError):
-        service.execute("DROP TABLE items", {}, identity("database:read"), "request-123")
+        service.execute("DROP TABLE employee_directory", {}, identity("database:read"), "request-123")
 
 
 def test_malformed_parameters_are_rejected(service):
     with pytest.raises(QueryInputError):
-        service.execute("items.by_kind", {"kind": ""}, identity("database:read"), "request-123")
+        service.execute("directory.by_department", {"department": ""}, identity("database:read"), "request-123")
 
 
 def test_database_permission_is_enforced(service):
     with pytest.raises(DatabasePermissionError):
-        service.execute("items.by_kind", {"kind": "public"}, identity(), "request-123")
+        service.execute("directory.by_department", {"department": "Engineering"}, identity(), "request-123")

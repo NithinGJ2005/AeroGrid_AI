@@ -5,7 +5,9 @@ from typing import Any
 import httpx
 import pytest
 from pydantic import BaseModel, Field
-from sqlalchemy import create_engine, text
+from sqlalchemy import text
+
+from conftest import DeterministicHashEmbedder
 
 from app.audit import InMemoryAuditSink
 from app.auth.service import Identity
@@ -64,7 +66,7 @@ class DeptParams(BaseModel):
 
 
 @pytest.fixture
-def test_setup(tmp_path: Path):
+def test_setup(tmp_path: Path, pg_clean):
     audit_sink = InMemoryAuditSink()
 
     # Document indexer
@@ -73,22 +75,27 @@ def test_setup(tmp_path: Path):
     doc_path.with_suffix(".md.acl.json").write_text(
         json.dumps({"allowed_roles": ["employee"]}), encoding="utf-8"
     )
-    indexer = DocumentIndexer([tmp_path], chunk_size=100, chunk_overlap=10)
+    indexer = DocumentIndexer(
+        [tmp_path], chunk_size=100, chunk_overlap=10, engine=pg_clean, embedder=DeterministicHashEmbedder()
+    )
     indexer.reindex()
 
-    # Database service
-    engine = create_engine("sqlite+pysqlite:///:memory:")
-    with engine.begin() as conn:
-        conn.execute(text("CREATE TABLE directory (dept TEXT, name TEXT)"))
-        conn.execute(text("INSERT INTO directory VALUES ('Product', 'Carol')"))
+    # Database service (PostgreSQL)
+    with pg_clean.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO employee_directory (employee_id, display_name, department) "
+                "VALUES ('EMP-P-1', 'Carol', 'Product')"
+            )
+        )
     catalog = {
         "directory.dept": QueryDefinition(
             identifier="directory.dept",
-            statement="SELECT dept, name FROM directory WHERE dept = :department",
+            statement="SELECT department AS dept, display_name AS name FROM employee_directory WHERE department = :department",
             parameter_model=DeptParams,
         )
     }
-    db_service = DatabaseQueryService(engine, catalog, audit_sink, max_result_rows=10, timeout_seconds=5)
+    db_service = DatabaseQueryService(pg_clean, catalog, audit_sink, max_result_rows=10, timeout_seconds=5)
 
     registry = MCPToolRegistry(audit_sink)
     registry.register(DocumentSearchMCPTool(indexer, audit_sink))

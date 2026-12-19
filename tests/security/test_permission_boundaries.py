@@ -77,47 +77,53 @@ def test_deny_by_default_role_permission_mapping():
     assert len(identity.permissions) == 0
 
 
-def test_document_acl_cross_role_isolation(tmp_path: Path):
+def test_document_acl_cross_role_isolation(tmp_path: Path, pg_clean):
     """Verify users cannot access documents restricted to other roles."""
+    from conftest import DeterministicHashEmbedder
+
     exec_doc = tmp_path / "executive_compensation.txt"
     exec_doc.write_text("Executive bonus and stock option allocations.", encoding="utf-8")
     exec_doc.with_suffix(".txt.acl.json").write_text(
-        json.dumps({"allowed_roles": ["executive"]}), encoding="utf-8"
+        json.dumps({"allowed_roles": ["admin"]}), encoding="utf-8"
     )
 
-    indexer = DocumentIndexer([tmp_path], 100, 10)
+    indexer = DocumentIndexer([tmp_path], 100, 10, engine=pg_clean, embedder=DeterministicHashEmbedder())
     indexer.reindex()
 
     # Regular employee with documents:search permission, but role "employee"
     employee_identity = Identity("regular-emp", frozenset({"employee"}), frozenset({"documents:search"}))
-    results = indexer.search("bonus", employee_identity)
+    results = indexer.search_documents("bonus", employee_identity)
     assert len(results) == 0
 
-    # Executive identity with role "executive"
-    exec_identity = Identity("ceo", frozenset({"executive"}), frozenset({"documents:search"}))
-    exec_results = indexer.search("bonus", exec_identity)
+    # Admin identity with role "admin"
+    exec_identity = Identity("ceo", frozenset({"admin"}), frozenset({"documents:search"}))
+    exec_results = indexer.search_documents("bonus", exec_identity)
     assert len(exec_results) == 1
     assert "bonus" in exec_results[0].content
 
 
-def test_missing_or_malformed_acl_denies_access_by_default(tmp_path: Path):
+def test_missing_or_malformed_acl_denies_access_by_default(tmp_path: Path, pg_clean):
     """Verify documents lacking valid ACL files are unreachable by any user."""
+    from conftest import DeterministicHashEmbedder
+
     unprotected_doc = tmp_path / "secret.txt"
     unprotected_doc.write_text("Unclassified confidential text", encoding="utf-8")
     # Intentionally omit .acl.json file
 
-    indexer = DocumentIndexer([tmp_path], 100, 10)
+    indexer = DocumentIndexer([tmp_path], 100, 10, engine=pg_clean, embedder=DeterministicHashEmbedder())
     indexer.reindex()
 
-    exec_identity = Identity("ceo", frozenset({"executive"}), frozenset({"documents:search"}))
-    results = indexer.search("confidential", exec_identity)
+    exec_identity = Identity("ceo", frozenset({"admin"}), frozenset({"documents:search"}))
+    results = indexer.search_documents("confidential", exec_identity)
     assert len(results) == 0
 
 
-def test_engineer_hr_mutual_document_isolation():
+def test_engineer_hr_mutual_document_isolation(pg_clean):
     """Verify Engineer cannot access HR documents, and HR cannot access Engineering documents."""
+    from conftest import DeterministicHashEmbedder
+
     sample_docs_path = Path("sample_docs")
-    indexer = DocumentIndexer([sample_docs_path], 800, 120)
+    indexer = DocumentIndexer([sample_docs_path], 800, 120, engine=pg_clean, embedder=DeterministicHashEmbedder())
     indexer.reindex()
 
     engineer_identity = Identity(
@@ -131,22 +137,18 @@ def test_engineer_hr_mutual_document_isolation():
         permissions=frozenset({"chat:use", "documents:search", "hr:read"}),
     )
 
-    # Engineer searches for engineering handbook -> found
-    eng_results = indexer.search("branching strategy", engineer_identity)
+    eng_results = indexer.search_documents("branching strategy", engineer_identity)
     assert len(eng_results) > 0
     assert any("engineering_handbook.md" == r.citation.filename for r in eng_results)
 
-    # Engineer searches for HR compensation guide -> denied / empty
-    hr_results_for_eng = indexer.search("salary band", engineer_identity)
+    hr_results_for_eng = indexer.search_documents("salary band", engineer_identity)
     assert len(hr_results_for_eng) == 0
 
-    # HR searches for HR compensation guide -> found
-    hr_results = indexer.search("salary band", hr_identity)
+    hr_results = indexer.search_documents("salary band", hr_identity)
     assert len(hr_results) > 0
     assert any("hr_benefits_guide.md" == r.citation.filename for r in hr_results)
 
-    # HR searches for engineering handbook -> denied / empty
-    eng_results_for_hr = indexer.search("branching strategy", hr_identity)
+    eng_results_for_hr = indexer.search_documents("branching strategy", hr_identity)
     assert len(eng_results_for_hr) == 0
 
 
@@ -183,12 +185,12 @@ def test_mcp_tools_filtered_by_caller_permissions():
     assert len(admin_descriptors) == 2
 
 
-def test_auth_me_endpoint_returns_identity_and_roles():
+def test_auth_me_endpoint_returns_identity_and_roles(pg_url: str):
     """Verify GET /api/v1/auth/me returns subject, roles, and mapped permissions."""
     from starlette.testclient import TestClient
     from app.main import create_app
 
-    cfg = make_settings()
+    cfg = make_settings(database_url=pg_url)
     app = create_app(cfg)
     client = TestClient(app)
 

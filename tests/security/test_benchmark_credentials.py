@@ -88,17 +88,16 @@ def test_local_dev_mode_with_explicit_credentials_succeeds():
         assert next(u[1] for u in users if u[0] == "admin.system") == admin_pw
 
 
-def test_staging_persistent_accounts_authenticate_with_env_store():
+def test_staging_persistent_accounts_authenticate_with_env_store(pg_clean):
     """Verify that staging accounts in an isolated auth database authenticate with credentials from the secret store."""
     import tempfile
     from pathlib import Path
     import dotenv
-    from app.auth.accounts import SqliteAuthStore
+    from app.auth.accounts import PostgresAuthStore
     from deploy.rotate_staging_credentials import update_env_file
 
     with tempfile.TemporaryDirectory() as td:
         env_path = Path(td) / ".env.staging"
-        db_path = Path(td) / "auth.staging.sqlite3"
 
         user_pw = "SyntheticUserPassword2026!Secure"
         admin_pw = "SyntheticAdminPassword2026!Secure"
@@ -109,7 +108,7 @@ def test_staging_persistent_accounts_authenticate_with_env_store():
         assert env.get("AEROGRID_USER_PASSWORD") == user_pw
         assert env.get("AEROGRID_ADMIN_PASSWORD") == admin_pw
 
-        store = SqliteAuthStore(db_path=str(db_path), is_production=True, iterations=1000)
+        store = PostgresAuthStore(engine=pg_clean, is_production=True, iterations=1000)
         store.create_user("staff.engineer", user_pw, "Staff Engineer", ["engineer"])
         store.create_user("hr.partner", user_pw, "HR Partner", ["hr"])
         store.create_user("corp.admin", admin_pw, "Corp Admin", ["admin"])
@@ -120,15 +119,14 @@ def test_staging_persistent_accounts_authenticate_with_env_store():
         assert store.authenticate("corp.admin", admin_pw) is not None
 
 
-def test_staging_persistent_accounts_reject_old_exposed_password():
+def test_staging_persistent_accounts_reject_old_exposed_password(pg_clean):
     """Verify that the old exposed password is strictly rejected for all active staging accounts."""
     import tempfile
     from pathlib import Path
-    from app.auth.accounts import SqliteAuthStore
+    from app.auth.accounts import PostgresAuthStore
 
     with tempfile.TemporaryDirectory() as td:
-        db_path = Path(td) / "auth.staging.sqlite3"
-        store = SqliteAuthStore(db_path=str(db_path), is_production=True, iterations=1000)
+        store = PostgresAuthStore(engine=pg_clean, is_production=True, iterations=1000)
 
         user_pw = "CurrentStagingPassword2026!Val"
         admin_pw = "CurrentAdminPassword2026!Val"
@@ -143,26 +141,25 @@ def test_staging_persistent_accounts_reject_old_exposed_password():
             assert auth_result is None, f"Exposed password must be rejected for {username}!"
 
 
-def test_controlled_rotation_end_to_end_on_isolated_fixture():
+def test_controlled_rotation_end_to_end_on_isolated_fixture(pg_url: str, pg_clean):
     """Verify that deploy/rotate_staging_credentials.py rotates credentials end-to-end on isolated fixtures."""
     import tempfile
     from pathlib import Path
-    from app.auth.accounts import SqliteAuthStore
+    from app.auth.accounts import PostgresAuthStore
     from deploy.rotate_staging_credentials import rotate_credentials
 
     with tempfile.TemporaryDirectory() as td:
         env_path = Path(td) / ".env.staging"
-        db_path = Path(td) / "auth.staging.sqlite3"
         test_revoked_pw = "RevokedSyntheticTestPassword2026!"
 
         # Initialize fixture database with accounts using initial passwords
-        store = SqliteAuthStore(db_path=str(db_path), is_production=True, iterations=1000)
+        store = PostgresAuthStore(engine=pg_clean, is_production=True, iterations=1000)
         store.create_user("staff.engineer", "InitialPW123!", "Staff Engineer", ["engineer"])
         store.create_user("hr.partner", "InitialPW123!", "HR Partner", ["hr"])
         store.create_user("corp.admin", "InitialAdminPW123!", "Corp Admin", ["admin"])
 
         # Execute controlled rotation against isolated fixture
-        ok = rotate_credentials(env_file=env_path, db_path=db_path, revoked_password=test_revoked_pw)
+        ok = rotate_credentials(env_file=env_path, database_url=pg_url, revoked_password=test_revoked_pw)
         assert ok is True
 
         # Rejection of revoked credential must hold
@@ -170,15 +167,14 @@ def test_controlled_rotation_end_to_end_on_isolated_fixture():
             assert store.authenticate(u, test_revoked_pw) is None
 
 
-def test_controlled_rotation_invariants():
-    """Verify that SqliteAuthStore.reset_password performs controlled rotation and durable audit logging."""
+def test_controlled_rotation_invariants(pg_clean):
+    """Verify that PostgresAuthStore.reset_password performs controlled rotation and durable audit logging."""
     import tempfile
     from pathlib import Path
-    from app.auth.accounts import SqliteAuthStore
+    from app.auth.accounts import PostgresAuthStore
 
     with tempfile.TemporaryDirectory() as td:
-        test_db = Path(td) / "test_auth.sqlite3"
-        store = SqliteAuthStore(db_path=str(test_db), is_production=True, iterations=1000)
+        store = PostgresAuthStore(engine=pg_clean, is_production=True, iterations=1000)
 
         old_pw = "OldSecretPassword123!"
         new_pw = "RotatedSecretPassword2026!New"

@@ -85,28 +85,29 @@ class ScriptedResponsesClient:
         )
 
 
-def _build_registry(tmp_path: Path, doc_text: str = "Paid time off is 25 days per year."):
+def _build_registry(tmp_path: Path, engine, doc_text: str = "Paid time off is 25 days per year."):
+    from conftest import DeterministicHashEmbedder
+
     audit_sink = InMemoryAuditSink()
     doc_path = tmp_path / "policies.md"
     doc_path.write_text(doc_text, encoding="utf-8")
     doc_path.with_suffix(".md.acl.json").write_text(
         json.dumps({"allowed_roles": ["employee"]}), encoding="utf-8"
     )
-    indexer = DocumentIndexer([tmp_path], chunk_size=200, chunk_overlap=20)
+    indexer = DocumentIndexer([tmp_path], chunk_size=200, chunk_overlap=20, engine=engine, embedder=DeterministicHashEmbedder())
     indexer.reindex()
 
-    engine = create_engine(
-        "sqlite+pysqlite:///:memory:",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
     with engine.begin() as conn:
-        conn.execute(text("CREATE TABLE directory (dept TEXT, name TEXT)"))
-        conn.execute(text("INSERT INTO directory VALUES ('Product', 'Carol')"))
+        conn.execute(
+            text(
+                "INSERT INTO employee_directory (employee_id, display_name, department) "
+                "VALUES ('EMP-P-1', 'Carol', 'Product')"
+            )
+        )
     catalog = {
         "directory.dept": QueryDefinition(
             identifier="directory.dept",
-            statement="SELECT dept, name FROM directory WHERE dept = :department",
+            statement="SELECT department AS dept, display_name AS name FROM employee_directory WHERE department = :department",
             parameter_model=DeptParams,
         )
     }
@@ -117,8 +118,8 @@ def _build_registry(tmp_path: Path, doc_text: str = "Paid time off is 25 days pe
     return audit_sink, indexer, db_service, registry
 
 
-def test_multihop_tool_chaining_sync_and_async(tmp_path: Path):
-    audit_sink, _, _, registry = _build_registry(tmp_path)
+def test_multihop_tool_chaining_sync_and_async(tmp_path: Path, pg_clean):
+    audit_sink, _, _, registry = _build_registry(tmp_path, pg_clean)
     cfg = make_settings(orchestration_max_iterations=3)
     http_client = ScriptedResponsesClient(
         [
@@ -171,8 +172,8 @@ def test_multihop_tool_chaining_sync_and_async(tmp_path: Path):
     assert len(async_result.citations) == 2
 
 
-def test_native_tool_calling_and_synthesize_disables_tools(tmp_path: Path):
-    audit_sink, _, _, registry = _build_registry(tmp_path)
+def test_native_tool_calling_and_synthesize_disables_tools(tmp_path: Path, pg_clean):
+    audit_sink, _, _, registry = _build_registry(tmp_path, pg_clean)
     cfg = make_settings(orchestration_max_iterations=1, llm_native_tool_calling=True)
     http_client = ScriptedResponsesClient(
         [
@@ -213,9 +214,9 @@ def test_native_tool_calling_and_synthesize_disables_tools(tmp_path: Path):
     assert http_client.calls[1]["kwargs"]["json"]["tool_choice"] == "none"
 
 
-def test_conversation_persistence_and_cross_user_isolation(tmp_path: Path):
-    audit_sink, indexer, db_service, registry = _build_registry(tmp_path)
-    cfg = make_settings()
+def test_conversation_persistence_and_cross_user_isolation(tmp_path: Path, pg_url: str, pg_clean):
+    audit_sink, indexer, db_service, registry = _build_registry(tmp_path, pg_clean)
+    cfg = make_settings(database_url=pg_url)
     http_client = ScriptedResponsesClient(
         [
             {"choices": [{"message": {"content": "Hello Alice, PTO is 25 days."}}]},
@@ -223,7 +224,7 @@ def test_conversation_persistence_and_cross_user_isolation(tmp_path: Path):
         ]
     )
     llm_client = LocalLLMClient(cfg, http_client)
-    conv_store = ConversationStore(":memory:")
+    conv_store = ConversationStore(engine=pg_clean)
     app = create_app(
         settings=cfg,
         llm_client=llm_client,

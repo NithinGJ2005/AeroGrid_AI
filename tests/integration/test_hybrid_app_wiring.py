@@ -1,37 +1,56 @@
-"""End-to-end FastAPI + MCP wiring tests for hybrid RAG and ENTERPRISE_QUERY_CATALOG."""
+"""End-to-end FastAPI + MCP wiring tests for PostgreSQL pgvector hybrid RAG and ENTERPRISE_QUERY_CATALOG."""
 
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import jwt
-import pytest
+from sqlalchemy import Engine
 from starlette.testclient import TestClient
 
 from app.config import Settings
+from app.documents.hybrid import HybridDocumentStore
 from app.main import create_app
+from conftest import DeterministicHashEmbedder
+from scripts.seed_enterprise_db import seed_enterprise_database
 
 
-def _make_token(cfg: Settings, subject: str, roles: list[str]) -> str:
+def _make_token(cfg: Settings, subject: str, roles: list[str], department: str | None = None) -> str:
+    payload = {
+        "sub": subject,
+        "roles": roles,
+        "aud": cfg.auth_audience,
+        "exp": datetime.now(timezone.utc) + timedelta(minutes=10),
+    }
+    if department:
+        payload["department"] = department
     return jwt.encode(
-        {
-            "sub": subject,
-            "roles": roles,
-            "aud": cfg.auth_audience,
-            "exp": datetime.now(timezone.utc) + timedelta(minutes=10),
-        },
+        payload,
         cfg.dev_auth_signing_key.get_secret_value(),
         algorithm="HS256",
     )
 
 
-def test_app_wires_hybrid_rag_and_enterprise_catalog_end_to_end() -> None:
-    model_dir = Path("models/bge-small-en-v1.5")
-    hybrid_db = Path("data/eval_hybrid.sqlite3")
-    ent_db = Path("enterprise.sqlite3")
-    if not (model_dir.is_dir() and hybrid_db.is_file() and ent_db.is_file()):
-        pytest.skip("Pre-staged offline BGE model, hybrid index, or enterprise DB not present")
+def test_app_wires_hybrid_rag_and_enterprise_catalog_end_to_end(
+    tmp_path: Path, pg_url: str, pg_clean: Engine
+) -> None:
+    seed_enterprise_database(pg_clean, seed=42)
+
+    corpus = tmp_path / "corpus"
+    eng_dir = corpus / "02_engineering" / "runbooks"
+    emp_dir = corpus / "01_general_employee"
+    eng_dir.mkdir(parents=True)
+    emp_dir.mkdir(parents=True)
+    (eng_dir / "_acl_policy.json").write_text(json.dumps({"allowed_roles": ["engineer", "admin"]}), encoding="utf-8")
+    (emp_dir / "_acl_policy.json").write_text(json.dumps({"allowed_roles": ["employee", "engineer", "admin"]}), encoding="utf-8")
+    (eng_dir / "svc-core-12.md").write_text("# Runbook svc-core-12\n\nIncident triage and rollback steps for svc-core-12.", encoding="utf-8")
+    (emp_dir / "handbook.md").write_text("# Employee Handbook\n\nWelcome onboarding overview for employees.", encoding="utf-8")
+
+    embedder = DeterministicHashEmbedder()
+    store = HybridDocumentStore(engine=pg_clean, embedder=embedder)
+    store.index_corpus(corpus)
 
     cfg = Settings(
         _env_file=None,
@@ -40,9 +59,7 @@ def test_app_wires_hybrid_rag_and_enterprise_catalog_end_to_end() -> None:
         dev_auth_signing_key="s" * 32,
         enable_development_auth=True,
         rag_backend="hybrid",
-        rag_embedding_model_dir=model_dir,
-        rag_hybrid_index_db_path=hybrid_db,
-        database_url=f"sqlite:///{ent_db.as_posix()}",
+        database_url=pg_url,
         db_catalog="enterprise",
         role_permission_map={
             "employee": ["chat:use", "documents:search", "database:read"],
@@ -50,13 +67,12 @@ def test_app_wires_hybrid_rag_and_enterprise_catalog_end_to_end() -> None:
             "admin": ["chat:use", "documents:search", "database:read", "admin:diagnostics"],
         },
     )
-    app = create_app(cfg)
+    app = create_app(cfg, document_indexer=store)
     with TestClient(app) as client:
-        eng_h = {"Authorization": f"Bearer {_make_token(cfg, 'bob.engineer', ['engineer'])}"}
-        emp_h = {"Authorization": f"Bearer {_make_token(cfg, 'alice.employee', ['employee'])}"}
-        adm_h = {"Authorization": f"Bearer {_make_token(cfg, 'admin.root', ['admin'])}"}
+        eng_h = {"Authorization": f"Bearer {_make_token(cfg, 'bob.engineer', ['engineer'], 'ENG')}"}
+        emp_h = {"Authorization": f"Bearer {_make_token(cfg, 'alice.employee', ['employee'], 'OPS')}"}
+        adm_h = {"Authorization": f"Bearer {_make_token(cfg, 'admin.root', ['admin'], 'SEC')}"}
 
-        # 1. Engineer queries real enterprise service catalog via MCP
         db_res = client.post(
             "/api/v1/mcp/tools/query_database",
             headers=eng_h,
@@ -65,7 +81,6 @@ def test_app_wires_hybrid_rag_and_enterprise_catalog_end_to_end() -> None:
         assert db_res.status_code == 200
         assert "svc-core-" in db_res.json()["content"]
 
-        # 2. Employee is denied engineering.service_catalog AND blocked from ctx_sub smuggling
         assert client.post(
             "/api/v1/mcp/tools/query_database",
             headers=emp_h,
@@ -77,7 +92,6 @@ def test_app_wires_hybrid_rag_and_enterprise_catalog_end_to_end() -> None:
             json={"parameters": {"query_id": "my.leave_balance", "parameters": {"ctx_sub": "bob.engineer"}}},
         ).status_code == 403
 
-        # 3. Engineer searches real hybrid RAG index twice (1 miss, 1 hit)
         for _ in range(2):
             rag_res = client.post(
                 "/api/v1/mcp/tools/search_documents",
@@ -87,7 +101,6 @@ def test_app_wires_hybrid_rag_and_enterprise_catalog_end_to_end() -> None:
             assert rag_res.status_code == 200
             assert any("svc-core-12" in c["filename"] for c in rag_res.json()["citations"])
 
-        # 4. Employee cannot retrieve engineering runbooks through FastAPI MCP boundary
         emp_rag = client.post(
             "/api/v1/mcp/tools/search_documents",
             headers=emp_h,
@@ -96,7 +109,6 @@ def test_app_wires_hybrid_rag_and_enterprise_catalog_end_to_end() -> None:
         assert emp_rag.status_code == 200
         assert all("svc-core-" not in c["filename"] for c in emp_rag.json()["citations"])
 
-        # 5. Cache telemetry reports hybrid cache miss/hit counters
         metrics = client.get("/api/v1/admin/metrics", headers=adm_h)
         assert metrics.status_code == 200
         doc_cache = metrics.json()["caches"]["documents"]

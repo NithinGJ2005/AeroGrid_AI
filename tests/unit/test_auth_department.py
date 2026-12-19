@@ -3,17 +3,17 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from unittest.mock import MagicMock
 
 import jwt
-import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
+from sqlalchemy import Engine
 from starlette.testclient import TestClient
 
 from app.auth.service import DevelopmentTokenAuthenticator, OIDCAuthenticator
 from app.config import AuthMode, Environment, Settings
 from app.main import create_app
+from scripts.seed_enterprise_db import seed_enterprise_database
 
 
 def test_dev_and_oidc_authenticators_extract_department_claim() -> None:
@@ -73,11 +73,10 @@ def test_dev_and_oidc_authenticators_extract_department_claim() -> None:
     assert oidc_ident.department == "ENG"
 
 
-def test_local_auth_auto_populates_department_for_live_my_department_open_tickets() -> None:
-    ent_db = Path("enterprise.sqlite3")
-    if not ent_db.is_file():
-        pytest.skip("enterprise.sqlite3 not seeded")
-
+def test_local_auth_auto_populates_department_for_live_my_department_open_tickets(
+    pg_url: str, pg_clean: Engine
+) -> None:
+    seed_enterprise_database(pg_clean, seed=42)
     cfg = Settings(
         _env_file=None,
         app_env=Environment.TEST,
@@ -85,9 +84,8 @@ def test_local_auth_auto_populates_department_for_live_my_department_open_ticket
         enable_development_auth=True,
         secret_key="k" * 32,
         dev_auth_signing_key="s" * 32,
-        auth_db_path=Path(":memory:"),
         password_hash_iterations=100_000,
-        database_url=f"sqlite:///{ent_db.as_posix()}",
+        database_url=pg_url,
         db_catalog="enterprise",
         role_permission_map={"employee": ["chat:use", "database:read"]},
     )

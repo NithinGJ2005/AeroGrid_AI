@@ -1,4 +1,4 @@
-"""Comprehensive verification for durable SQLite auth, cookie-only browser sessions,
+"""""Comprehensive verification for durable PostgreSQL auth, cookie-only browser sessions,
 complete CSRF protection, PBKDF2 600k hashing upgrade, fine-grained administrative
 permissions, role escalation defenses, and departmental isolation.
 """
@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 from starlette.testclient import TestClient
 
-from app.auth.accounts import SqliteAuthStore, hash_password, verify_password
+from app.auth.accounts import PostgresAuthStore, hash_password, verify_password
 from app.config import Environment, Settings
 from app.main import create_app
 
@@ -25,9 +25,7 @@ def make_test_settings(**overrides) -> Settings:
         "enable_development_auth": True,
         "auth_mode": "local",
         "session_expiry_minutes": 60,
-        "database_url": "sqlite:///./sample_db.sqlite3",
         "document_roots": [Path("./sample_docs")],
-        "auth_db_path": ":memory:",
         "password_hash_iterations": 100_000,  # Fast iterations for test speed
         "allowed_origins": ["http://127.0.0.1:8000", "http://localhost:8000"],
         "role_permission_map": {
@@ -57,65 +55,55 @@ def make_test_settings(**overrides) -> Settings:
 # Priority 1: Durable Identity & Session State
 # ---------------------------------------------------------------------------
 
-def test_sqlite_durability_across_restarts(tmp_path: Path):
-    """Verify accounts, deactivations, role changes, and revocations survive restarts."""
-    db_file = tmp_path / "durable_auth.sqlite3"
-
-    # Worker 1 / Process 1
-    store1 = SqliteAuthStore(db_path=db_file, iterations=100_000)
+def test_postgres_durability_across_restarts(pg_url: str, pg_clean):
+    """Verify accounts, deactivations, role changes, and revocations survive store restarts in PostgreSQL."""
+    del pg_clean
+    store1 = PostgresAuthStore(database_url=pg_url, iterations=100_000)
+    store1.seed_default_accounts()
     store1.create_user("charlie.parker", "ParkerPass2026!", "Charlie Parker", ["engineer"])
     store1.revoke("jti_test_revocation_123", subject="charlie.parker", expires_at=time.time() + 3600)
     store1.set_active_status("alice.chen", False)
     store1.update_roles("bob.smith", ["engineer", "hr"])
+    store1.close()
 
-    # Simulate restart: open new store instance on same file
-    store2 = SqliteAuthStore(db_path=db_file, iterations=100_000)
-
-    # 1. New user survived
-    charlie = store2.get_user("charlie.parker")
-    assert charlie is not None
-    assert charlie.full_name == "Charlie Parker"
-    assert charlie.roles == ["engineer"]
-
-    # 2. Deactivation survived
-    alice = store2.get_user("alice.chen")
-    assert alice is not None
-    assert alice.is_active is False
-    assert store2.authenticate("alice.chen", "EngineeringLead2026!") is None
-
-    # 3. Role change survived
-    bob = store2.get_user("bob.smith")
-    assert bob is not None
-    assert set(bob.roles) == {"engineer", "hr"}
-
-    # 4. Revocation survived
-    assert store2.is_revoked("jti_test_revocation_123") is True
+    store2 = PostgresAuthStore(database_url=pg_url, iterations=100_000)
+    try:
+        charlie = store2.get_user("charlie.parker")
+        assert charlie is not None and charlie.full_name == "Charlie Parker" and charlie.roles == ["engineer"]
+        alice = store2.get_user("alice.chen")
+        assert alice is not None and alice.is_active is False
+        assert store2.authenticate("alice.chen", "EngineeringLead2026!") is None
+        bob = store2.get_user("bob.smith")
+        assert bob is not None and set(bob.roles) == {"engineer", "hr"}
+        assert store2.is_revoked("jti_test_revocation_123") is True
+    finally:
+        store2.close()
 
 
-def test_sqlite_backup_and_recovery(tmp_path: Path):
-    """Verify online hot backup creates an exact, queryable snapshot."""
-    db_file = tmp_path / "primary_auth.sqlite3"
-    backup_file = tmp_path / "backup_auth.sqlite3"
+def test_postgres_persistence_and_atomic_rollback(pg_clean, pg_url: str):
+    """Verify PostgreSQL persistence across store instances and atomic transaction rollback."""
+    from sqlalchemy import text
 
-    store = SqliteAuthStore(db_path=db_file, iterations=100_000)
+    store = PostgresAuthStore(engine=pg_clean, iterations=100_000)
     store.create_user("diana.prince", "DianaAmazon2026!", "Diana Prince", ["admin"])
     store.revoke("jti_backup_check", subject="diana.prince", expires_at=time.time() + 3600)
 
-    # Perform online hot backup
-    store.backup(backup_file)
-    assert backup_file.is_file()
+    try:
+        with pg_clean.begin() as conn:
+            conn.execute(text("DELETE FROM users WHERE username = 'diana.prince'"))
+            raise RuntimeError("Simulated mid-migration failure")
+    except RuntimeError:
+        pass
 
-    # Recover from backup
-    recovered_store = SqliteAuthStore(db_path=backup_file, iterations=100_000)
+    recovered_store = PostgresAuthStore(engine=pg_clean, iterations=100_000)
     diana = recovered_store.get_user("diana.prince")
-    assert diana is not None
-    assert diana.full_name == "Diana Prince"
+    assert diana is not None and diana.full_name == "Diana Prince"
     assert recovered_store.is_revoked("jti_backup_check") is True
 
 
-def test_sqlite_prune_expired_revocations(tmp_path: Path):
+def test_postgres_prune_expired_revocations(pg_clean, pg_url: str):
     """Verify expired session revocations are pruned while active ones are preserved."""
-    store = SqliteAuthStore(db_path=":memory:", iterations=100_000)
+    store = PostgresAuthStore(engine=pg_clean, iterations=100_000)
     now = time.time()
 
     # Expired 1 hour ago
@@ -133,9 +121,9 @@ def test_sqlite_prune_expired_revocations(tmp_path: Path):
 # Priority 2: Cookie-Only Browser Authentication
 # ---------------------------------------------------------------------------
 
-def test_browser_login_cookie_only_no_bearer_token():
+def test_browser_login_cookie_only_no_bearer_token(pg_url: str, pg_clean):
     """Verify browser logins receive NO bearer token in JSON, but receive session and CSRF cookies."""
-    cfg = make_test_settings()
+    cfg = make_test_settings(database_url=pg_url)
     app = create_app(cfg)
     client = TestClient(app)
 
@@ -160,9 +148,9 @@ def test_browser_login_cookie_only_no_bearer_token():
     assert me_res.json()["subject"] == "alice.chen"
 
 
-def test_api_client_token_endpoint_returns_bearer_token():
+def test_api_client_token_endpoint_returns_bearer_token(pg_url: str, pg_clean):
     """Verify programmatic API client endpoint returns a bearer token for non-browser automation."""
-    cfg = make_test_settings()
+    cfg = make_test_settings(database_url=pg_url)
     app = create_app(cfg)
     client = TestClient(app)
 
@@ -186,9 +174,9 @@ def test_api_client_token_endpoint_returns_bearer_token():
 # Priority 3: Complete CSRF Protection
 # ---------------------------------------------------------------------------
 
-def test_csrf_cookie_mutations_protection():
+def test_csrf_cookie_mutations_protection(pg_url: str, pg_clean):
     """Verify all CSRF edge cases for cookie-authenticated mutating requests."""
-    cfg = make_test_settings()
+    cfg = make_test_settings(database_url=pg_url)
     app = create_app(cfg)
     client = TestClient(app)
 
@@ -248,9 +236,9 @@ def test_csrf_cookie_mutations_protection():
     assert res_good.json()["status"] == "logged_out"
 
 
-def test_csrf_bearer_token_api_bypasses_cookie_csrf():
+def test_csrf_bearer_token_api_bypasses_cookie_csrf(pg_url: str, pg_clean):
     """Verify programmatic API calls using Authorization: Bearer bypass ambient cookie CSRF checks."""
-    cfg = make_test_settings()
+    cfg = make_test_settings(database_url=pg_url)
     app = create_app(cfg)
     client = TestClient(app)
 
@@ -270,12 +258,12 @@ def test_csrf_bearer_token_api_bypasses_cookie_csrf():
 # Priority 4: Password Hashing Parameters & Upgrade Migration
 # ---------------------------------------------------------------------------
 
-def test_password_hash_automatic_migration(tmp_path: Path):
+def test_password_hash_automatic_migration(tmp_path: Path, pg_url: str, pg_clean):
     """Verify legacy 100k hashes automatically upgrade to 600k on successful login."""
-    db_file = tmp_path / "migration_test.sqlite3"
-
+    
     # Step 1: Create store configured with legacy 100k iterations
-    legacy_store = SqliteAuthStore(db_path=db_file, iterations=100_000)
+    legacy_store = PostgresAuthStore(engine=pg_clean, iterations=100_000)
+    legacy_store.seed_default_accounts()
     legacy_store.create_user("legacy.user", "LegacySecret2026!", "Legacy User", ["employee"])
 
     acc_before = legacy_store.get_user("legacy.user")
@@ -283,7 +271,7 @@ def test_password_hash_automatic_migration(tmp_path: Path):
     old_hash = acc_before.password_hash
 
     # Step 2: Open store configured with target 600k iterations
-    upgraded_store = SqliteAuthStore(db_path=db_file, iterations=600_000)
+    upgraded_store = PostgresAuthStore(engine=pg_clean, iterations=600_000)
 
     # Step 3: User logs in -> verify password succeeds and hash is upgraded
     authenticated = upgraded_store.authenticate("legacy.user", "LegacySecret2026!")
@@ -300,9 +288,9 @@ def test_password_hash_automatic_migration(tmp_path: Path):
     assert any(e["action"] == "password_hash_migrated" for e in audit_events)
 
 
-def test_admin_password_reset_and_session_invalidation():
+def test_admin_password_reset_and_session_invalidation(pg_url: str, pg_clean):
     """Verify admin password reset revokes all existing sessions for the target user."""
-    cfg = make_test_settings()
+    cfg = make_test_settings(database_url=pg_url)
     app = create_app(cfg)
     client = TestClient(app)
 
@@ -350,9 +338,9 @@ def test_admin_password_reset_and_session_invalidation():
     assert client.get("/api/v1/auth/me", headers=new_headers).status_code == 200
 
 
-def test_production_mode_does_not_seed_demo_accounts():
+def test_production_mode_does_not_seed_demo_accounts(pg_url: str, pg_clean):
     """Verify that in production mode, demo accounts with default passwords are not seeded."""
-    store = SqliteAuthStore(db_path=":memory:", is_production=True)
+    store = PostgresAuthStore(engine=pg_clean, is_production=True)
     users = store.list_users()
     assert len(users) == 0
     assert store.get_user("alice.chen") is None
@@ -363,9 +351,9 @@ def test_production_mode_does_not_seed_demo_accounts():
 # Priority 5: Fine-Grained Administrative Authorization
 # ---------------------------------------------------------------------------
 
-def test_fine_grained_administrative_permissions():
+def test_fine_grained_administrative_permissions(pg_url: str, pg_clean):
     """Verify distinct separation of users:read, users:write, audit:read, and admin:diagnostics."""
-    cfg = make_test_settings()
+    cfg = make_test_settings(database_url=pg_url)
     app = create_app(cfg)
     client = TestClient(app)
 
@@ -415,9 +403,9 @@ def test_fine_grained_administrative_permissions():
     assert client.get("/api/v1/admin/metrics", headers=aud_h).status_code == 403
 
 
-def test_self_assignment_and_privilege_escalation_defenses():
+def test_self_assignment_and_privilege_escalation_defenses(pg_url: str, pg_clean):
     """Verify users cannot self-escalate roles or grant admin roles beyond their authority."""
-    cfg = make_test_settings()
+    cfg = make_test_settings(database_url=pg_url)
     app = create_app(cfg)
     client = TestClient(app)
 
@@ -468,9 +456,9 @@ def test_self_assignment_and_privilege_escalation_defenses():
 # Priority 6: Data Isolation & Direct MCP Execution
 # ---------------------------------------------------------------------------
 
-def test_direct_mcp_call_authorization_and_isolation():
+def test_direct_mcp_call_authorization_and_isolation(pg_url: str, pg_clean):
     """Verify direct MCP tool executions enforce authorization boundaries independently."""
-    cfg = make_test_settings()
+    cfg = make_test_settings(database_url=pg_url)
     app = create_app(cfg)
     client = TestClient(app)
 
@@ -517,9 +505,9 @@ def test_direct_mcp_call_authorization_and_isolation():
     assert len(hr_on_eng_docs.json()["citations"]) == 0
 
 
-def test_role_changes_immediately_invalidate_permissions():
+def test_role_changes_immediately_invalidate_permissions(pg_url: str, pg_clean):
     """Verify modifying a user's roles immediately updates authorization without token reissue or restart."""
-    cfg = make_test_settings()
+    cfg = make_test_settings(database_url=pg_url)
     app = create_app(cfg)
     client = TestClient(app)
 
@@ -572,7 +560,7 @@ def test_role_changes_immediately_invalidate_permissions():
     assert res_restored.status_code == 200
 
 
-def test_document_cache_invalidation_on_acl_change(tmp_path: Path):
+def test_document_cache_invalidation_on_acl_change(tmp_path: Path, pg_url: str, pg_clean):
     """Verify document chunk cache is invalidated when adjacent ACL changes."""
     from app.documents.service import DocumentIndexer
     from app.auth.service import Identity

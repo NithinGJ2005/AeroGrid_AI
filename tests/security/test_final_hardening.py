@@ -17,7 +17,7 @@ import secrets
 import pytest
 from starlette.testclient import TestClient
 
-from app.auth.accounts import SqliteAuthStore, hash_password
+from app.auth.accounts import PostgresAuthStore, hash_password
 from app.auth.service import Identity
 from app.config import Environment, Settings
 from app.db.catalog import SAMPLE_QUERY_CATALOG
@@ -37,9 +37,7 @@ def make_settings(**overrides) -> Settings:
         "enable_development_auth": True,
         "auth_mode": "local",
         "session_expiry_minutes": 60,
-        "database_url": "sqlite:///./sample_db.sqlite3",
         "document_roots": [Path("./sample_docs")],
-        "auth_db_path": ":memory:",
         "password_hash_iterations": 100_000,
         "allowed_origins": ["http://127.0.0.1:8000", "http://localhost:8000"],
         "role_permission_map": {
@@ -65,10 +63,11 @@ def make_settings(**overrides) -> Settings:
 # 1. Removal of development shortcuts & credentials in production
 # ---------------------------------------------------------------------------
 
-def test_production_removes_demo_shortcuts_and_credentials():
+def test_production_removes_demo_shortcuts_and_credentials(pg_url: str, pg_clean):
     """Verify production mode hides demo accounts, refuses demo passwords, and drops dev endpoints."""
     # 1. Check /api/v1/auth/config in production
     prod_cfg = make_settings(
+        database_url=pg_url,
         app_env="production",
         secret_key=secrets.token_hex(32),
         enable_development_auth=False,
@@ -91,8 +90,8 @@ def test_production_removes_demo_shortcuts_and_credentials():
     # 2. Verify dev-token endpoint is NOT mounted in production
     assert client.get("/api/v1/auth/dev-token").status_code == 404
 
-    # 3. Verify SqliteAuthStore in production does not seed demo accounts
-    prod_store = SqliteAuthStore(db_path=":memory:", is_production=True)
+    # 3. Verify PostgresAuthStore in production does not seed demo accounts
+    prod_store = PostgresAuthStore(engine=pg_clean, is_production=True)
     assert len(prod_store.list_users()) == 0
 
     # 4. Even if an account was seeded previously, sample demo passwords are strictly rejected in production
@@ -103,9 +102,9 @@ def test_production_removes_demo_shortcuts_and_credentials():
     assert prod_store.authenticate("alice.chen", "NonDemoSecurePass2026!") is not None
 
 
-def test_development_mode_exposes_demo_config():
+def test_development_mode_exposes_demo_config(pg_url: str, pg_clean):
     """Verify development mode cleanly exposes quick sign-in config when enabled."""
-    dev_cfg = make_settings()
+    dev_cfg = make_settings(database_url=pg_url)
     app = create_app(dev_cfg)
     client = TestClient(app)
 
@@ -123,9 +122,9 @@ def test_development_mode_exposes_demo_config():
 # 2. Account-switching with genuine session invalidation
 # ---------------------------------------------------------------------------
 
-def test_account_switching_invalidates_session_and_clears_access():
+def test_account_switching_invalidates_session_and_clears_access(pg_url: str, pg_clean):
     """Verify switching employee terminates prior session on backend, preventing reuse."""
-    cfg = make_settings()
+    cfg = make_settings(database_url=pg_url)
     app = create_app(cfg)
     client = TestClient(app)
 
@@ -173,9 +172,9 @@ def test_account_switching_invalidates_session_and_clears_access():
 # 3. Least-privilege separation of administrative diagnostics from business data
 # ---------------------------------------------------------------------------
 
-def test_admin_least_privilege_denied_hr_and_engineering_records():
+def test_admin_least_privilege_denied_hr_and_engineering_records(pg_url: str, pg_clean):
     """Verify security admin cannot read HR records, engineering inventory, or department documents."""
-    cfg = make_settings()
+    cfg = make_settings(database_url=pg_url)
     app = create_app(cfg)
     client = TestClient(app)
 
@@ -271,9 +270,9 @@ def test_admin_least_privilege_denied_hr_and_engineering_records():
 # 4. Employee-directory filtering, data fidelity & citation provenance
 # ---------------------------------------------------------------------------
 
-def test_department_directory_exact_filtering_and_provenance():
+def test_department_directory_exact_filtering_and_provenance(pg_url: str, pg_clean):
     """Verify 'Data Engineering' returns 0 rows without silent broadening, while 'Engineering' returns records."""
-    cfg = make_settings()
+    cfg = make_settings(database_url=pg_url)
     app = create_app(cfg)
     client = TestClient(app)
 
@@ -312,13 +311,13 @@ def test_department_directory_exact_filtering_and_provenance():
     # Accurate citation with table provenance is generated
     citations = eng_res.json()["citations"]
     assert len(citations) == 1
-    assert "sample_db.sqlite3" in citations[0]["filename"]
-    assert "employee_directory" in citations[0]["filename"]
+    assert "postgresql" in citations[0]["filename"]
+    assert "directory.by_department" in citations[0]["filename"]
 
 
-def test_chat_response_includes_accurate_tool_trace():
+def test_chat_response_includes_accurate_tool_trace(pg_url: str, pg_clean):
     """Verify chat endpoint returns accurate execution tool trace rather than frontend guessing."""
-    cfg = make_settings()
+    cfg = make_settings(database_url=pg_url)
 
     class ScriptedCatalogLLM(LocalLLMClient):
         def __init__(self):
@@ -362,7 +361,7 @@ def test_chat_response_includes_accurate_tool_trace():
     assert "directory.by_department" in body["tool_trace"]
     assert "employee_directory table" in body["tool_trace"]
     assert len(body["citations"]) == 1
-    assert "sample_db.sqlite3" in body["citations"][0]["filename"]
+    assert "postgresql" in body["citations"][0]["filename"]
 
 
 # ---------------------------------------------------------------------------

@@ -2,7 +2,7 @@
 
 import json
 import os
-import sqlite3
+from sqlalchemy import text
 import subprocess
 import sys
 import tempfile
@@ -10,11 +10,11 @@ from pathlib import Path
 
 import pytest
 
-from app.auth.accounts import SqliteAuthStore
+from app.auth.accounts import PostgresAuthStore
 
 
-def test_account_provisioning_with_complex_passwords_and_special_chars():
-    """Verify that SqliteAuthStore safely provisions and authenticates accounts with quotes, backslashes, and special characters."""
+def test_account_provisioning_with_complex_passwords_and_special_chars(pg_clean):
+    """Verify that PostgresAuthStore safely provisions and authenticates accounts with quotes, backslashes, and special characters."""
     test_passwords = [
         r'P@ss\"word\With\"Quotes\'And\\Backslashes!',
         r'Complex\"\"Key\\//::;;$$``^^&&**(())',
@@ -25,8 +25,7 @@ def test_account_provisioning_with_complex_passwords_and_special_chars():
 
     for idx, password in enumerate(test_passwords, start=1):
         with tempfile.TemporaryDirectory() as td:
-            db_path = Path(td) / "test_auth.sqlite3"
-            store = SqliteAuthStore(db_path=db_path, is_production=True, iterations=1000)
+            store = PostgresAuthStore(engine=pg_clean, is_production=True, iterations=1000)
 
             username = f"user_{idx}"
             role = "engineer"
@@ -62,7 +61,7 @@ def test_account_provisioning_with_complex_passwords_and_special_chars():
             assert store.authenticate(username, password + "_wrong") is None
 
 
-def test_exact_provisioning_stdin_pipeline():
+def test_exact_provisioning_stdin_pipeline(pg_url: str):
     """Verify the exact stdin streaming pipeline between producer and consumer scripts against a disposable DB across Python runtimes."""
     interpreters = [sys.executable]
     py311_candidate = Path(r"C:\Users\Chinmayi G J\AppData\Roaming\uv\python\cpython-3.11-windows-x86_64-none\python.exe")
@@ -76,11 +75,11 @@ def test_exact_provisioning_stdin_pipeline():
 
     for python_bin in interpreters:
         with tempfile.TemporaryDirectory() as td:
-            db_path = str(Path(td) / "auth.sqlite3")
+            db_url = pg_url
 
             consumer_code = f"""
 import json, sys
-from app.auth.accounts import SqliteAuthStore
+from app.auth.accounts import PostgresAuthStore
 
 creds = json.load(sys.stdin)
 username = creds["username"].strip()
@@ -98,7 +97,7 @@ if role not in ALLOWED_TEST_ROLES:
 role_label = role.capitalize()
 full_name = f"Staging {{role_label}}"
 
-store = SqliteAuthStore(db_path=r"{db_path}", is_production=True, iterations=1000)
+store = PostgresAuthStore(database_url=r"{db_url}", is_production=True, iterations=1000)
 store.create_user(username=username, password=password, full_name=full_name, roles=[role])
 print(f"Provisioned temporary staging user: {{username}} with role: {{role}}")
 """
@@ -130,14 +129,14 @@ json.dump(payload, sys.stdout)
             assert "Provisioned temporary staging user: staging_test_user with role: engineer" in out
 
             # Verify authentication against disposable database
-            verify_store = SqliteAuthStore(db_path=db_path, is_production=True, iterations=1000)
+            verify_store = PostgresAuthStore(database_url=pg_url, is_production=True, iterations=1000)
             auth_user = verify_store.authenticate("staging_test_user", complex_pw)
             assert auth_user is not None
             assert auth_user.roles == ["engineer"]
             assert verify_store.authenticate("staging_test_user", "IncorrectPassword123!") is None
 
 
-def test_ordinary_provisioning_rejects_admin_and_unsupported_roles():
+def test_ordinary_provisioning_rejects_admin_and_unsupported_roles(pg_url: str, pg_clean):
     """Verify that ordinary test-account provisioning strictly rejects 'admin' and unsupported roles before calling create_user, auditing all failures."""
     repo_root = Path(__file__).resolve().parents[2]
     site_packages = repo_root / ".venv" / "Lib" / "site-packages"
@@ -146,7 +145,7 @@ def test_ordinary_provisioning_rejects_admin_and_unsupported_roles():
 
     consumer_template = """
 import json, sys
-from app.auth.accounts import SqliteAuthStore
+from app.auth.accounts import PostgresAuthStore
 
 creds = json.load(sys.stdin)
 username = creds["username"].strip()
@@ -156,7 +155,7 @@ role = creds["role"].strip().lower()
 # Server-side role validation before invoking account store
 ALLOWED_TEST_ROLES = {"employee", "engineer", "hr", "analyst"}
 if role == "admin":
-    store = SqliteAuthStore(db_path=DB_PATH, is_production=True, iterations=1000)
+    store = PostgresAuthStore(database_url=DB_URL, is_production=True, iterations=1000)
     store.record_admin_audit(
         actor="ordinary_staging_provisioning",
         action="user_created",
@@ -166,7 +165,7 @@ if role == "admin":
     )
     sys.exit("ERROR: Accidental admin provisioning prevented. The \\"admin\\" role cannot be assigned through ordinary staging test-account provisioning. Refer to Section 5.1.1 for privileged administrator provisioning.")
 if role not in ALLOWED_TEST_ROLES:
-    store = SqliteAuthStore(db_path=DB_PATH, is_production=True, iterations=1000)
+    store = PostgresAuthStore(database_url=DB_URL, is_production=True, iterations=1000)
     store.record_admin_audit(
         actor="ordinary_staging_provisioning",
         action="user_created",
@@ -177,14 +176,14 @@ if role not in ALLOWED_TEST_ROLES:
     allowed_str = ", ".join(sorted(ALLOWED_TEST_ROLES))
     sys.exit(f"ERROR: Unsupported role \\"{role}\\". Permitted staging test roles are: {allowed_str}")
 
-store = SqliteAuthStore(db_path=DB_PATH, is_production=True, iterations=1000)
+store = PostgresAuthStore(database_url=DB_URL, is_production=True, iterations=1000)
 store.create_user(username=username, password=password, full_name=f"Staging {role.capitalize()}", roles=[role])
 print(f"Provisioned temporary staging user: {username} with role: {role}")
 """
 
     with tempfile.TemporaryDirectory() as td:
-        db_path = str(Path(td) / "auth.sqlite3")
-        consumer_code = consumer_template.replace("DB_PATH", repr(db_path))
+        db_url = pg_url
+        consumer_code = consumer_template.replace("DB_URL", repr(db_path))
 
         # 1. Reject 'admin' in ordinary flow
         p1 = subprocess.Popen(
@@ -199,9 +198,9 @@ print(f"Provisioned temporary staging user: {username} with role: {role}")
         assert "Accidental admin provisioning prevented" in err
 
         # Verify rogue_admin was not created but was recorded as denied in audit log
-        store = SqliteAuthStore(db_path=db_path, is_production=True, iterations=1000)
+        store = PostgresAuthStore(engine=pg_clean, is_production=True, iterations=1000)
         assert store.get_user("rogue_admin") is None
-        audit_events = store.list_admin_audit_events()
+        audit_events = store.list_audit_logs()
         assert any(e["target"] == "rogue_admin" and e["outcome"] == "denied" for e in audit_events)
 
         # 2. Reject unsupported roles
@@ -217,11 +216,11 @@ print(f"Provisioned temporary staging user: {username} with role: {role}")
             assert p2.returncode != 0
             assert f"Unsupported role \"{bad_role}\"" in err
 
-            audit_events = store.list_admin_audit_events()
+            audit_events = store.list_audit_logs()
             assert any(e["target"] == f"test_{bad_role}" and e["outcome"] == "denied" for e in audit_events)
 
 
-def test_privileged_admin_provisioning_with_explicit_authorization():
+def test_privileged_admin_provisioning_with_explicit_authorization(pg_url: str, pg_clean):
     """Verify dedicated privileged administrator account provisioning with ticket approval verification, operator audit attribution, and audit failure recording."""
     repo_root = Path(__file__).resolve().parents[2]
     site_packages = repo_root / ".venv" / "Lib" / "site-packages"
@@ -230,9 +229,9 @@ def test_privileged_admin_provisioning_with_explicit_authorization():
 
     privileged_consumer = r"""
 import json, os, sys
-from app.auth.accounts import SqliteAuthStore
+from app.auth.accounts import PostgresAuthStore
 
-store = SqliteAuthStore(db_path=DB_PATH, is_production=True, iterations=1000)
+store = PostgresAuthStore(database_url=DB_URL, is_production=True, iterations=1000)
 
 try:
     creds = json.load(sys.stdin)
@@ -288,8 +287,8 @@ except Exception as e:
 """
 
     with tempfile.TemporaryDirectory() as td:
-        db_path = str(Path(td) / "auth.sqlite3")
-        consumer_code = privileged_consumer.replace("DB_PATH", repr(db_path))
+        db_url = pg_url
+        consumer_code = privileged_consumer.replace("DB_URL", repr(db_path))
 
         # 1. Successful provisioning with valid ticket, approval reference, independent approver, and verified host operator
         p1 = subprocess.Popen(
@@ -304,7 +303,7 @@ except Exception as e:
         assert "Provisioned authorized privileged administrator: stage_adm by operator: sec_ops_alice (Ticket: CHG-20261017-001, Approver: cab_chair_morris, Approval: CAB-APP-202610-092)" in out
 
         # Verify admin in database and audit log
-        store = SqliteAuthStore(db_path=db_path, is_production=True, iterations=1000)
+        store = PostgresAuthStore(engine=pg_clean, is_production=True, iterations=1000)
         admin_account = store.authenticate("stage_adm", "AdminPassword123!")
         assert admin_account is not None
         assert admin_account.roles == ["admin"]
@@ -313,7 +312,7 @@ except Exception as e:
         assert admin_account.username == "stage_adm"
 
         # Verify audit trail contains composite operator, independent approver, ticket, and approval attribution with allowed outcome
-        audit_events = store.list_admin_audit_events()
+        audit_events = store.list_audit_logs()
         allowed_admin_event = next(e for e in audit_events if e["target"] == "stage_adm" and e["outcome"] == "allowed")
         assert "host_operator:sec_ops_alice" in allowed_admin_event["actor"]
         assert "approver:cab_chair_morris" in allowed_admin_event["actor"]
@@ -337,7 +336,7 @@ except Exception as e:
         out, err = p2.communicate()
         assert p2.returncode != 0
         assert "Ticket must match organizational format" in err or "Invalid ticket format" in err or "Missing or invalid organizational change authorization ticket" in err
-        events = store.list_admin_audit_events()
+        events = store.list_audit_logs()
         assert any(e["target"] == "stage_adm2" and e["outcome"] == "denied" for e in events)
 
         # 3. Rejection of unapproved ticket (format valid, but approval missing or empty)
@@ -351,7 +350,7 @@ except Exception as e:
         out, err = p2.communicate()
         assert p2.returncode != 0
         assert "verified ticket approval" in err or "Missing approval evidence" in err
-        events = store.list_admin_audit_events()
+        events = store.list_audit_logs()
         assert any(e["target"] == "stage_adm3" and e["outcome"] == "denied" for e in events)
 
         # 4. Rejection of missing / untrusted operator identity
@@ -365,15 +364,14 @@ except Exception as e:
         out, err = p2.communicate()
         assert p2.returncode != 0
         assert "Missing host operator identity" in err or "Missing or unauthorized host operator identity" in err
-        events = store.list_admin_audit_events()
+        events = store.list_audit_logs()
         assert any(e["target"] == "stage_adm4" and e["outcome"] == "denied" for e in events)
 
 
-def test_privileged_admin_provisioning_approved_itsm_scenario():
+def test_privileged_admin_provisioning_approved_itsm_scenario(pg_clean):
     """Verify privileged administrator provisioning with an approved ITSM integration and complete audit attribution."""
     with tempfile.TemporaryDirectory() as td:
-        db_path = Path(td) / "auth.sqlite3"
-        store = SqliteAuthStore(db_path=db_path, is_production=True, iterations=1000)
+        store = PostgresAuthStore(engine=pg_clean, is_production=True, iterations=1000)
 
         mock_itsm = lambda t: {
             "status": "APPROVED",
@@ -395,7 +393,7 @@ def test_privileged_admin_provisioning_approved_itsm_scenario():
         assert account.username == "stage_adm_itsm"
         assert account.roles == ["admin"]
 
-        audit_events = store.list_admin_audit_events()
+        audit_events = store.list_audit_logs()
         allowed_events = [e for e in audit_events if e["target"] == "stage_adm_itsm" and e["outcome"] == "allowed"]
         assert len(allowed_events) >= 1
         priv_event = next(e for e in allowed_events if e["action"] == "privileged_admin_provision")
@@ -411,11 +409,10 @@ def test_privileged_admin_provisioning_approved_itsm_scenario():
         assert priv_event["details"]["approval_ref"] == "CAB-APP-202610-092"
 
 
-def test_privileged_admin_provisioning_rejected_and_cancelled_itsm_scenarios():
+def test_privileged_admin_provisioning_rejected_and_cancelled_itsm_scenarios(pg_clean):
     """Verify that privileged administrator provisioning is rejected when change ticket is rejected or cancelled in ITSM."""
     with tempfile.TemporaryDirectory() as td:
-        db_path = Path(td) / "auth.sqlite3"
-        store = SqliteAuthStore(db_path=db_path, is_production=True, iterations=1000)
+        store = PostgresAuthStore(engine=pg_clean, is_production=True, iterations=1000)
 
         # 1. Rejected ticket in ITSM
         mock_rejected = lambda t: {
@@ -433,7 +430,7 @@ def test_privileged_admin_provisioning_rejected_and_cancelled_itsm_scenarios():
                 itsm_client=mock_rejected,
             )
         assert store.get_user("rejected_admin") is None
-        events = store.list_admin_audit_events()
+        events = store.list_audit_logs()
         rej_event = next(e for e in events if e["target"] == "rejected_admin")
         assert rej_event["outcome"] == "denied"
         assert "rejected in ITSM" in rej_event["details"]["error"]
@@ -454,16 +451,15 @@ def test_privileged_admin_provisioning_rejected_and_cancelled_itsm_scenarios():
                 itsm_client=mock_cancelled,
             )
         assert store.get_user("cancelled_admin") is None
-        events = store.list_admin_audit_events()
+        events = store.list_audit_logs()
         canc_event = next(e for e in events if e["target"] == "cancelled_admin")
         assert canc_event["outcome"] == "denied"
 
 
-def test_privileged_admin_provisioning_nonexistent_itsm_ticket_scenario():
+def test_privileged_admin_provisioning_nonexistent_itsm_ticket_scenario(pg_clean):
     """Verify that privileged provisioning fails when the ticket does not exist in ITSM (nonexistent ticket / 404)."""
     with tempfile.TemporaryDirectory() as td:
-        db_path = Path(td) / "auth.sqlite3"
-        store = SqliteAuthStore(db_path=db_path, is_production=True, iterations=1000)
+        store = PostgresAuthStore(engine=pg_clean, is_production=True, iterations=1000)
 
         mock_nonexistent = lambda t: None
         with pytest.raises(ValueError, match="does not exist in ITSM"):
@@ -476,17 +472,16 @@ def test_privileged_admin_provisioning_nonexistent_itsm_ticket_scenario():
                 itsm_client=mock_nonexistent,
             )
         assert store.get_user("ghost_admin") is None
-        events = store.list_admin_audit_events()
+        events = store.list_audit_logs()
         ghost_event = next(e for e in events if e["target"] == "ghost_admin")
         assert ghost_event["outcome"] == "denied"
         assert "does not exist in ITSM" in ghost_event["details"]["error"]
 
 
-def test_privileged_admin_provisioning_missing_ticket_scenario():
+def test_privileged_admin_provisioning_missing_ticket_scenario(pg_clean):
     """Verify that privileged provisioning fails when change ticket is missing or empty."""
     with tempfile.TemporaryDirectory() as td:
-        db_path = Path(td) / "auth.sqlite3"
-        store = SqliteAuthStore(db_path=db_path, is_production=True, iterations=1000)
+        store = PostgresAuthStore(engine=pg_clean, is_production=True, iterations=1000)
 
         with pytest.raises(ValueError, match="Missing change ticket"):
             store.provision_privileged_admin(
@@ -498,17 +493,16 @@ def test_privileged_admin_provisioning_missing_ticket_scenario():
                 manual_attestation=True,
             )
         assert store.get_user("missing_ticket_admin") is None
-        events = store.list_admin_audit_events()
+        events = store.list_audit_logs()
         miss_event = next(e for e in events if e["target"] == "missing_ticket_admin")
         assert miss_event["outcome"] == "denied"
         assert "Missing change ticket" in miss_event["details"]["error"]
 
 
-def test_privileged_admin_provisioning_arbitrary_approval_reference_strictly_rejected():
+def test_privileged_admin_provisioning_arbitrary_approval_reference_strictly_rejected(pg_clean):
     """Verify that privileged provisioning cannot proceed merely because a syntactically valid ticket and arbitrary approval-reference string were supplied."""
     with tempfile.TemporaryDirectory() as td:
-        db_path = Path(td) / "auth.sqlite3"
-        store = SqliteAuthStore(db_path=db_path, is_production=True, iterations=1000)
+        store = PostgresAuthStore(engine=pg_clean, is_production=True, iterations=1000)
 
         arbitrary_references = [
             "arbitrary_string",
@@ -534,7 +528,7 @@ def test_privileged_admin_provisioning_arbitrary_approval_reference_strictly_rej
                     manual_attestation=True,
                 )
             assert store.get_user(target_user) is None
-            events = store.list_admin_audit_events()
+            events = store.list_audit_logs()
             bad_event = next(e for e in events if e["target"] == target_user and e["outcome"] == "denied")
             assert "Inadequate approval evidence" in bad_event["details"]["error"]
 
@@ -554,16 +548,15 @@ def test_privileged_admin_provisioning_arbitrary_approval_reference_strictly_rej
                 itsm_client=mock_itsm,
             )
         assert store.get_user("mismatched_admin") is None
-        events = store.list_admin_audit_events()
+        events = store.list_audit_logs()
         mismatch_event = next(e for e in events if e["target"] == "mismatched_admin" and e["outcome"] == "denied")
         assert "does not match ITSM record approval ID" in mismatch_event["details"]["error"]
 
 
-def test_privileged_admin_provisioning_manual_operator_attestation_enforced():
+def test_privileged_admin_provisioning_manual_operator_attestation_enforced(pg_clean):
     """Verify that manual air-gapped staging provisioning requires explicit operator attestation of portal verification."""
     with tempfile.TemporaryDirectory() as td:
-        db_path = Path(td) / "auth.sqlite3"
-        store = SqliteAuthStore(db_path=db_path, is_production=True, iterations=1000)
+        store = PostgresAuthStore(engine=pg_clean, is_production=True, iterations=1000)
 
         # Attempt provisioning with valid ticket and CAB ref, but manual_attestation=False
         with pytest.raises(ValueError, match="Manual approval verification required"):
@@ -577,7 +570,7 @@ def test_privileged_admin_provisioning_manual_operator_attestation_enforced():
                 manual_attestation=False,
             )
         assert store.get_user("unattested_admin") is None
-        events = store.list_admin_audit_events()
+        events = store.list_audit_logs()
         unattested_event = next(e for e in events if e["target"] == "unattested_admin")
         assert unattested_event["outcome"] == "denied"
         assert "Manual approval verification required" in unattested_event["details"]["error"]
@@ -597,11 +590,10 @@ def test_privileged_admin_provisioning_manual_operator_attestation_enforced():
         assert account.roles == ["admin"]
 
 
-def test_privileged_admin_provisioning_target_system_mismatch_rejected():
+def test_privileged_admin_provisioning_target_system_mismatch_rejected(pg_clean):
     """Verify that an approved ITSM change ticket targeting a different system cannot be used for intranet-assistant."""
     with tempfile.TemporaryDirectory() as td:
-        db_path = Path(td) / "auth.sqlite3"
-        store = SqliteAuthStore(db_path=db_path, is_production=True, iterations=1000)
+        store = PostgresAuthStore(engine=pg_clean, is_production=True, iterations=1000)
 
         mock_wrong_system = lambda t: {
             "status": "APPROVED",
@@ -618,17 +610,16 @@ def test_privileged_admin_provisioning_target_system_mismatch_rejected():
                 itsm_client=mock_wrong_system,
             )
         assert store.get_user("wrong_sys_admin") is None
-        events = store.list_admin_audit_events()
+        events = store.list_audit_logs()
         wrong_sys_event = next(e for e in events if e["target"] == "wrong_sys_admin")
         assert wrong_sys_event["outcome"] == "denied"
         assert "does not match 'intranet-assistant'" in wrong_sys_event["details"]["error"]
 
 
-def test_audit_records_capture_all_fields_and_integrity_boundary():
+def test_audit_records_capture_all_fields_and_integrity_boundary(pg_clean):
     """Verify that audit records capture operator, ticket, approval reference, target account, action, timestamp, and outcome without claiming non-repudiation."""
     with tempfile.TemporaryDirectory() as td:
-        db_path = Path(td) / "auth.sqlite3"
-        store = SqliteAuthStore(db_path=db_path, is_production=True, iterations=1000)
+        store = PostgresAuthStore(engine=pg_clean, is_production=True, iterations=1000)
 
         # 1. Allowed event
         store.provision_privileged_admin(
@@ -655,7 +646,7 @@ def test_audit_records_capture_all_fields_and_integrity_boundary():
         except ValueError:
             pass
 
-        events = store.list_admin_audit_events()
+        events = store.list_audit_logs()
         assert len(events) >= 2
 
         for ev in events:
@@ -709,69 +700,24 @@ def test_runbook_commands_and_python311_syntax_consistency():
             assert flag in cmd_clean, f"Docker Compose command in runbook missing '{flag}': {cmd_clean}"
 
 
-def test_disposable_wal_backup_and_service_stopped_rollback():
-    """Verify SQLite WAL atomic snapshot creation, pointer recording, and service-stopped rollback restoration."""
-    with tempfile.TemporaryDirectory() as td:
-        base_dir = Path(td)
-        storage_dir = base_dir / "auth_storage"
-        storage_dir.mkdir()
-        backup_dir = base_dir / "backups"
-        backup_dir.mkdir()
+def test_postgres_transaction_isolation_and_rollback_safety(pg_clean):
+    """Verify PostgreSQL ACID rollback restores prior committed user state cleanly."""
+    store = PostgresAuthStore(engine=pg_clean, is_production=True, iterations=1000)
+    store.create_user("rollback_user", "RollbackPass123!", "Rollback User", ["hr"])
+    assert store.authenticate("rollback_user", "RollbackPass123!") is not None
 
-        live_db = storage_dir / "auth.sqlite3"
+    try:
+        with pg_clean.begin() as conn:
+            conn.execute(text("DELETE FROM users WHERE username = 'rollback_user'"))
+            raise RuntimeError("Simulated failed deployment migration")
+    except RuntimeError:
+        pass
 
-        # 1. Initialize store with sample user
-        store = SqliteAuthStore(db_path=live_db, is_production=True, iterations=1000)
-        store.create_user("rollback_user", "RollbackPass123!", "Rollback User", ["hr"])
-        assert store.authenticate("rollback_user", "RollbackPass123!") is not None
-
-        # 2. Perform online WAL checkpoint and atomic backup using Python sqlite3 API
-        snapshot_path = backup_dir / "auth.sqlite3.snapshot.20261017_120000"
-        src_conn = sqlite3.connect(live_db)
-        src_conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
-        dst_conn = sqlite3.connect(snapshot_path)
-        with dst_conn:
-            src_conn.backup(dst_conn)
-        dst_conn.close()
-        src_conn.close()
-
-        # Record exact snapshot path to pointer file
-        pointer_file = backup_dir / "latest_verified_snapshot.txt"
-        pointer_file.write_text(str(snapshot_path), encoding="utf-8")
-        assert snapshot_path.exists()
-
-        # 3. Simulate failure / corruption in live database
-        bad_conn = sqlite3.connect(live_db)
-        with bad_conn:
-            bad_conn.execute("DROP TABLE accounts;")
-        bad_conn.close()
-
-        # Verify broken state
-        broken_conn = sqlite3.connect(live_db)
-        cur = broken_conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='accounts';")
-        assert cur.fetchone() is None
-        broken_conn.close()
-
-        # 4. Service-stopped rollback: clean up stale WAL/SHM and copy snapshot over live DB
-        target_snapshot = Path(pointer_file.read_text(encoding="utf-8").strip())
-        assert target_snapshot.exists()
-
-        wal_file = storage_dir / "auth.sqlite3-wal"
-        shm_file = storage_dir / "auth.sqlite3-shm"
-        if wal_file.exists():
-            wal_file.unlink()
-        if shm_file.exists():
-            shm_file.unlink()
-
-        import shutil
-        shutil.copy2(target_snapshot, live_db)
-
-        # 5. Verify restored database
-        restored_store = SqliteAuthStore(db_path=live_db, is_production=True, iterations=1000)
-        restored_user = restored_store.authenticate("rollback_user", "RollbackPass123!")
-        assert restored_user is not None
-        assert restored_user.username == "rollback_user"
-        assert restored_user.roles == ["hr"]
+    restored_store = PostgresAuthStore(engine=pg_clean, is_production=True, iterations=1000)
+    restored_user = restored_store.authenticate("rollback_user", "RollbackPass123!")
+    assert restored_user is not None
+    assert restored_user.username == "rollback_user"
+    assert restored_user.roles == ["hr"]
 
 
 def verify_image_digests(
@@ -818,11 +764,10 @@ def test_preflight_image_comparison_logic():
     assert any("intranet-assistant-app:1.0.0" in err and "digest mismatch" in err for err in errors)
 
 
-def test_sqlite_auth_store_create_user_audits_failures_and_admin_separation():
-    """Verify that SqliteAuthStore.create_user records audit failure events on invalid passwords, duplicate accounts, and attributes privileged creators."""
+def test_postgres_auth_store_create_user_audits_failures_and_admin_separation(pg_clean):
+    """Verify that PostgresAuthStore.create_user records audit failure events on invalid passwords, duplicate accounts, and attributes privileged creators."""
     with tempfile.TemporaryDirectory() as td:
-        db_path = Path(td) / "auth.sqlite3"
-        store = SqliteAuthStore(db_path=db_path, is_production=True, iterations=1000)
+        store = PostgresAuthStore(engine=pg_clean, is_production=True, iterations=1000)
 
         # 1. Short password fails and is audited with denied outcome
         with pytest.raises(ValueError, match="at least 8 characters"):
@@ -833,7 +778,7 @@ def test_sqlite_auth_store_create_user_audits_failures_and_admin_separation():
                 roles=["engineer"],
                 actor="host_operator:audited_operator|ticket:CHG-20261017-001",
             )
-        audit_events = store.list_admin_audit_events()
+        audit_events = store.list_audit_logs()
         short_pw_event = next(e for e in audit_events if e["target"] == "short_pw_user")
         assert short_pw_event["outcome"] == "denied"
         assert "at least 8 characters" in short_pw_event["details"]["error"]
@@ -848,7 +793,7 @@ def test_sqlite_auth_store_create_user_audits_failures_and_admin_separation():
             actor="host_operator:audited_operator|ticket:CHG-20261017-001",
         )
         assert user.username == "valid_user"
-        audit_events = store.list_admin_audit_events()
+        audit_events = store.list_audit_logs()
         allowed_event = next(e for e in audit_events if e["target"] == "valid_user" and e["outcome"] == "allowed")
         assert "host_operator:audited_operator" in allowed_event["actor"]
 
@@ -861,18 +806,17 @@ def test_sqlite_auth_store_create_user_audits_failures_and_admin_separation():
                 roles=["engineer"],
                 actor="host_operator:audited_operator|ticket:CHG-20261017-001",
             )
-        audit_events = store.list_admin_audit_events()
+        audit_events = store.list_audit_logs()
         duplicate_event = next(e for e in audit_events if e["target"] == "valid_user" and e["outcome"] == "denied")
         assert "already exists" in duplicate_event["details"]["error"]
 
 
-def test_operator_identity_spoofing_via_arbitrary_sudo_user_fails_closed():
+def test_operator_identity_spoofing_via_arbitrary_sudo_user_fails_closed(pg_clean):
     """Verify that an arbitrary SUDO_USER environment value differing from kernel audit loginuid is rejected and fails closed."""
     from unittest.mock import patch, MagicMock
 
     with tempfile.TemporaryDirectory() as td:
-        db_path = Path(td) / "auth.sqlite3"
-        store = SqliteAuthStore(db_path=db_path, is_production=True, iterations=1000)
+        store = PostgresAuthStore(engine=pg_clean, is_production=True, iterations=1000)
 
         mock_pwd = MagicMock()
         mock_pw_entry = MagicMock()
@@ -906,17 +850,16 @@ def test_operator_identity_spoofing_via_arbitrary_sudo_user_fails_closed():
                 )
 
         assert store.get_user("spoofed_admin") is None
-        events = store.list_admin_audit_events()
+        events = store.list_audit_logs()
         spoofed_event = next(e for e in events if e["target"] == "spoofed_admin")
         assert spoofed_event["outcome"] == "denied"
         assert "spoofing detected" in spoofed_event["details"]["error"]
 
 
-def test_operator_unauthorized_group_fails_closed():
+def test_operator_unauthorized_group_fails_closed(pg_clean):
     """Verify that an operator who is authenticated but not a member of authorized administrative groups fails closed."""
     with tempfile.TemporaryDirectory() as td:
-        db_path = Path(td) / "auth.sqlite3"
-        store = SqliteAuthStore(db_path=db_path, is_production=True, iterations=1000)
+        store = PostgresAuthStore(engine=pg_clean, is_production=True, iterations=1000)
 
         # Operator is in staff/contractor groups, but not sudo/wheel/secops/admin
         unauthorized_groups = {"unauthorized_alice": ["staff", "contractor"]}
@@ -934,17 +877,16 @@ def test_operator_unauthorized_group_fails_closed():
             )
 
         assert store.get_user("unauth_admin") is None
-        events = store.list_admin_audit_events()
+        events = store.list_audit_logs()
         unauth_event = next(e for e in events if e["target"] == "unauth_admin")
         assert unauth_event["outcome"] == "denied"
         assert "not authorized" in unauth_event["details"]["error"]
 
 
-def test_operator_missing_or_root_or_nobody_fails_closed():
+def test_operator_missing_or_root_or_nobody_fails_closed(pg_clean):
     """Verify that missing, root, nobody, or daemon operators fail closed immediately."""
     with tempfile.TemporaryDirectory() as td:
-        db_path = Path(td) / "auth.sqlite3"
-        store = SqliteAuthStore(db_path=db_path, is_production=True, iterations=1000)
+        store = PostgresAuthStore(engine=pg_clean, is_production=True, iterations=1000)
 
         for disallowed in ["", "root", "nobody", "daemon", "unknown"]:
             target_user = f"adm_for_{disallowed or 'empty'}"
@@ -959,7 +901,7 @@ def test_operator_missing_or_root_or_nobody_fails_closed():
                     manual_attestation=True,
                 )
             assert store.get_user(target_user) is None
-            events = store.list_admin_audit_events()
+            events = store.list_audit_logs()
             disallowed_event = next(e for e in events if e["target"] == target_user)
             assert disallowed_event["outcome"] == "denied"
 
@@ -1055,11 +997,10 @@ def test_operator_missing_sudo_metadata_fails_closed():
             resolve_trusted_operator_identity(allow_posix_kernel_audit=True)
 
 
-def test_two_person_rule_segregation_of_duties_enforced():
+def test_two_person_rule_segregation_of_duties_enforced(pg_clean):
     """Verify that the air-gapped manual approval flow strictly enforces the two-person rule (segregation of duties)."""
     with tempfile.TemporaryDirectory() as td:
-        db_path = Path(td) / "auth.sqlite3"
-        store = SqliteAuthStore(db_path=db_path, is_production=True, iterations=1000)
+        store = PostgresAuthStore(engine=pg_clean, is_production=True, iterations=1000)
 
         # 1. Operator attempts to act as their own approver (self-approval)
         with pytest.raises(ValueError, match="Segregation of duties violation"):
@@ -1073,7 +1014,7 @@ def test_two_person_rule_segregation_of_duties_enforced():
                 manual_attestation=True,
             )
         assert store.get_user("self_approved_adm") is None
-        events = store.list_admin_audit_events()
+        events = store.list_audit_logs()
         self_event = next(e for e in events if e["target"] == "self_approved_adm")
         assert self_event["outcome"] == "denied"
         assert "Segregation of duties violation" in self_event["details"]["error"]
@@ -1090,7 +1031,7 @@ def test_two_person_rule_segregation_of_duties_enforced():
                 manual_attestation=True,
             )
         assert store.get_user("no_approver_adm") is None
-        events = store.list_admin_audit_events()
+        events = store.list_audit_logs()
         no_appr_event = next(e for e in events if e["target"] == "no_approver_adm")
         assert no_appr_event["outcome"] == "denied"
         assert "Independent approval required" in no_appr_event["details"]["error"]
@@ -1107,19 +1048,18 @@ def test_two_person_rule_segregation_of_duties_enforced():
         )
         assert valid_account is not None
         assert valid_account.username == "two_person_adm"
-        events = store.list_admin_audit_events()
+        events = store.list_audit_logs()
         success_event = next(e for e in events if e["target"] == "two_person_adm" and e["outcome"] == "allowed")
         assert success_event["details"]["operator"] == "secops_operator"
         assert success_event["details"]["independent_approver"] == "cab_chair_morris"
 
 
-def test_itsm_network_error_and_invalid_response_fails_closed():
+def test_itsm_network_error_and_invalid_response_fails_closed(pg_clean):
     """Verify that network errors, HTTP 500 errors, and malformed responses from ITSM fail closed immediately."""
     import urllib.error
 
     with tempfile.TemporaryDirectory() as td:
-        db_path = Path(td) / "auth.sqlite3"
-        store = SqliteAuthStore(db_path=db_path, is_production=True, iterations=1000)
+        store = PostgresAuthStore(engine=pg_clean, is_production=True, iterations=1000)
 
         # 1. Network / connection failure
         def mock_net_fail(t):
@@ -1135,7 +1075,7 @@ def test_itsm_network_error_and_invalid_response_fails_closed():
                 itsm_client=mock_net_fail,
             )
         assert store.get_user("net_err_adm") is None
-        events = store.list_admin_audit_events()
+        events = store.list_audit_logs()
         net_event = next(e for e in events if e["target"] == "net_err_adm")
         assert net_event["outcome"] == "denied"
 
@@ -1174,27 +1114,27 @@ def test_itsm_network_error_and_invalid_response_fails_closed():
         assert store.get_user("empty_resp_adm") is None
 
 
-def test_audit_storage_failure_fails_closed_without_creating_account():
-    """Verify that an audit storage failure rolls back the entire transaction, preventing privileged account creation without an audit trail."""
-    with tempfile.TemporaryDirectory() as td:
-        db_path = Path(td) / "auth.sqlite3"
-        store = SqliteAuthStore(db_path=db_path, is_production=True, iterations=1000)
+def test_audit_storage_failure_fails_closed_without_creating_account(pg_clean):
+    """Verify that a PostgreSQL audit_logs INSERT failure rolls back privileged account creation."""
+    store = PostgresAuthStore(engine=pg_clean, is_production=True, iterations=1000)
 
-        # Install SQLite trigger: raise error on INSERT into admin_audit_events
-        conn = sqlite3.connect(db_path)
-        with conn:
-            conn.execute(
+    with pg_clean.begin() as conn:
+        conn.execute(
+            text(
                 """
-                CREATE TRIGGER fail_admin_audit_insert
-                BEFORE INSERT ON admin_audit_events
+                CREATE OR REPLACE FUNCTION fail_audit_log_fn() RETURNS trigger AS $$
                 BEGIN
-                    SELECT RAISE(FAIL, 'Simulated disk I/O audit storage failure');
+                    RAISE EXCEPTION 'Simulated disk I/O audit storage failure';
                 END;
+                $$ LANGUAGE plpgsql;
+                CREATE TRIGGER fail_admin_audit_insert
+                BEFORE INSERT ON audit_logs
+                FOR EACH ROW EXECUTE FUNCTION fail_audit_log_fn();
                 """
             )
-        conn.close()
-
-        with pytest.raises(sqlite3.Error, match="Simulated disk I/O audit storage failure"):
+        )
+    try:
+        with pytest.raises(Exception, match="Simulated disk I/O audit storage failure"):
             store.provision_privileged_admin(
                 username="failing_audit_adm",
                 password="AdminPassword123!",
@@ -1204,16 +1144,17 @@ def test_audit_storage_failure_fails_closed_without_creating_account():
                 independent_approver="cab_chair_morris",
                 manual_attestation=True,
             )
-
-        # Verify that the atomic transaction rolled back and NO account exists in the database
         assert store.get_user("failing_audit_adm") is None
+    finally:
+        with pg_clean.begin() as conn:
+            conn.execute(text("DROP TRIGGER IF EXISTS fail_admin_audit_insert ON audit_logs;"))
+            conn.execute(text("DROP FUNCTION IF EXISTS fail_audit_log_fn();"))
 
 
-def test_account_identifiers_not_altered_to_encode_approval_evidence():
+def test_account_identifiers_not_altered_to_encode_approval_evidence(pg_clean):
     """Verify that account identifiers (username and full_name) are preserved cleanly without encoding approval strings, and sensitive material is excluded from logs."""
     with tempfile.TemporaryDirectory() as td:
-        db_path = Path(td) / "auth.sqlite3"
-        store = SqliteAuthStore(db_path=db_path, is_production=True, iterations=1000)
+        store = PostgresAuthStore(engine=pg_clean, is_production=True, iterations=1000)
 
         account = store.provision_privileged_admin(
             username="clean_admin_user",
@@ -1233,8 +1174,8 @@ def test_account_identifiers_not_altered_to_encode_approval_evidence():
         assert "secops_operator" not in account.full_name
         assert "CAB-APP-" not in account.full_name
 
-        # All approval evidence must be stored strictly as structured metadata in admin_audit_events
-        events = store.list_admin_audit_events()
+        # All approval evidence must be stored strictly as structured metadata in audit_logs
+        events = store.list_audit_logs()
         admin_event = next(e for e in events if e["target"] == "clean_admin_user" and e["outcome"] == "allowed")
 
         details = admin_event["details"]
@@ -1254,7 +1195,7 @@ def test_account_identifiers_not_altered_to_encode_approval_evidence():
         assert "token" not in details
 
 
-def test_unauthorized_approver_fails_closed():
+def test_unauthorized_approver_fails_closed(pg_clean):
     """Verify that an approver not recognized as an authorized CAB Chair or SecOps Lead fails closed immediately."""
     from app.auth.accounts import verify_change_approval
 
@@ -1269,8 +1210,7 @@ def test_unauthorized_approver_fails_closed():
         )
 
     with tempfile.TemporaryDirectory() as td:
-        db_path = Path(td) / "auth.sqlite3"
-        store = SqliteAuthStore(db_path=db_path, is_production=True, iterations=1000)
+        store = PostgresAuthStore(engine=pg_clean, is_production=True, iterations=1000)
 
         # 2. User-supplied arbitrary approver not in AUTHORIZED_CHANGE_APPROVERS via store fails closed
         with pytest.raises(ValueError, match="is not authorized to approve privileged changes") as exc_info:
@@ -1285,7 +1225,7 @@ def test_unauthorized_approver_fails_closed():
             )
         assert isinstance(exc_info.value.__cause__, PermissionError)
         assert store.get_user("unauthorized_appr_adm") is None
-        events = store.list_admin_audit_events()
+        events = store.list_audit_logs()
         event = next(e for e in events if e["target"] == "unauthorized_appr_adm")
         assert event["outcome"] == "denied"
         assert "not authorized to approve privileged changes" in event["details"]["error"]
@@ -1306,11 +1246,10 @@ def test_unauthorized_approver_fails_closed():
         assert store.get_user("restricted_appr_adm") is None
 
 
-def test_missing_and_unverifiable_approver_evidence_fails_closed():
+def test_missing_and_unverifiable_approver_evidence_fails_closed(pg_clean):
     """Verify that missing tickets, missing approval references, invalid reference formats, or absent attestation fail closed."""
     with tempfile.TemporaryDirectory() as td:
-        db_path = Path(td) / "auth.sqlite3"
-        store = SqliteAuthStore(db_path=db_path, is_production=True, iterations=1000)
+        store = PostgresAuthStore(engine=pg_clean, is_production=True, iterations=1000)
 
         # 1. Missing ticket
         with pytest.raises(ValueError, match="Missing change ticket"):
@@ -1365,11 +1304,10 @@ def test_missing_and_unverifiable_approver_evidence_fails_closed():
         assert store.get_user("no_attest_adm") is None
 
 
-def test_itsm_self_approval_and_mismatched_approver_fails_closed():
+def test_itsm_self_approval_and_mismatched_approver_fails_closed(pg_clean):
     """Verify that ITSM records indicating operator self-approval, approver mismatch, or unauthorized approver fail closed."""
     with tempfile.TemporaryDirectory() as td:
-        db_path = Path(td) / "auth.sqlite3"
-        store = SqliteAuthStore(db_path=db_path, is_production=True, iterations=1000)
+        store = PostgresAuthStore(engine=pg_clean, is_production=True, iterations=1000)
 
         # 1. ITSM record shows the operator approved their own ticket (self-approval in ITSM)
         mock_self_approval_client = lambda t: {
@@ -1428,11 +1366,10 @@ def test_itsm_self_approval_and_mismatched_approver_fails_closed():
         assert store.get_user("itsm_unauth_adm") is None
 
 
-def test_structured_audit_metadata_links_all_five_required_fields():
+def test_structured_audit_metadata_links_all_five_required_fields(pg_clean):
     """Verify that both air-gapped and ITSM successful provisioning link ticket, target_system, approval_ref, operator, and independent_approver."""
     with tempfile.TemporaryDirectory() as td:
-        db_path = Path(td) / "auth.sqlite3"
-        store = SqliteAuthStore(db_path=db_path, is_production=True, iterations=1000)
+        store = PostgresAuthStore(engine=pg_clean, is_production=True, iterations=1000)
 
         # 1. Air-gapped manual verification path
         air_gapped_user = store.provision_privileged_admin(
@@ -1446,7 +1383,7 @@ def test_structured_audit_metadata_links_all_five_required_fields():
         )
         assert air_gapped_user is not None
 
-        events = store.list_admin_audit_events()
+        events = store.list_audit_logs()
         air_event = next(e for e in events if e["target"] == "air_gapped_adm" and e["outcome"] == "allowed")
         details = air_event["details"]
 
@@ -1476,7 +1413,7 @@ def test_structured_audit_metadata_links_all_five_required_fields():
         )
         assert itsm_user is not None
 
-        events = store.list_admin_audit_events()
+        events = store.list_audit_logs()
         itsm_event = next(e for e in events if e["target"] == "itsm_verified_adm" and e["outcome"] == "allowed")
         details2 = itsm_event["details"]
 
@@ -1489,7 +1426,7 @@ def test_structured_audit_metadata_links_all_five_required_fields():
         assert details2["status"] == "APPROVED"
 
 
-def test_unauthorized_and_spoofed_approver_identities_fail_closed():
+def test_unauthorized_and_spoofed_approver_identities_fail_closed(pg_clean):
     """Verify that unauthorized, lookalike, or injection-attempted approver names fail closed immediately."""
     from app.auth.accounts import verify_change_approval
 
@@ -1503,8 +1440,7 @@ def test_unauthorized_and_spoofed_approver_identities_fail_closed():
     ]
 
     with tempfile.TemporaryDirectory() as td:
-        db_path = Path(td) / "auth.sqlite3"
-        store = SqliteAuthStore(db_path=db_path, is_production=True, iterations=1000)
+        store = PostgresAuthStore(engine=pg_clean, is_production=True, iterations=1000)
 
         for candidate in spoofed_candidates:
             # 1. Direct verify_change_approval
@@ -1530,19 +1466,18 @@ def test_unauthorized_and_spoofed_approver_identities_fail_closed():
                     manual_attestation=True,
                 )
             assert store.get_user(target_user) is None
-            events = store.list_admin_audit_events()
+            events = store.list_audit_logs()
             denied_event = next(e for e in events if e["target"] == target_user and e["outcome"] == "denied")
             assert "not authorized to approve privileged changes" in denied_event["details"]["error"]
 
 
-def test_attempts_to_modify_or_bypass_approver_authorization_fail_closed():
+def test_attempts_to_modify_or_bypass_approver_authorization_fail_closed(pg_clean):
     """Verify that callers cannot inject unauthorized approvers via parameters, config files, or env vars."""
     from unittest.mock import patch
     from app.auth.accounts import get_authorized_change_approvers, verify_change_approval
 
     with tempfile.TemporaryDirectory() as td:
-        db_path = Path(td) / "auth.sqlite3"
-        store = SqliteAuthStore(db_path=db_path, is_production=True, iterations=1000)
+        store = PostgresAuthStore(engine=pg_clean, is_production=True, iterations=1000)
 
         # 1. Caller attempts to supply custom authorized_approvers containing unauthorized names
         with pytest.raises(ValueError, match="Approver authorization bypass attempt detected") as exc_info:
@@ -1576,13 +1511,12 @@ def test_attempts_to_modify_or_bypass_approver_authorization_fail_closed():
             get_authorized_change_approvers(config_path=bad_cfg)
 
 
-def test_itsm_service_auth_and_transport_security_enforced():
+def test_itsm_service_auth_and_transport_security_enforced(pg_clean):
     """Verify that ITSM integration requires service tokens, HTTPS transport for remote hosts, and rejects wildcard target systems."""
     from unittest.mock import patch
 
     with tempfile.TemporaryDirectory() as td:
-        db_path = Path(td) / "auth.sqlite3"
-        store = SqliteAuthStore(db_path=db_path, is_production=True, iterations=1000)
+        store = PostgresAuthStore(engine=pg_clean, is_production=True, iterations=1000)
 
         # 1. Incomplete configuration: URL without Token
         with pytest.raises(ValueError, match="Incomplete ITSM integration configuration"):

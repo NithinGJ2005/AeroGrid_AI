@@ -6,7 +6,7 @@ from pathlib import Path
 import httpx
 import pytest
 from pydantic import BaseModel, Field
-from sqlalchemy import create_engine, text
+from sqlalchemy import text
 
 from app.audit import InMemoryAuditSink
 from app.auth.service import Identity
@@ -42,23 +42,29 @@ class MockLLMWithInjectionInspection:
         )
 
 
-def test_sql_injection_defense_via_catalog_parameterization():
-    """Verify malicious SQL injection payloads cannot modify or bypass cataloged queries."""
+def test_sql_injection_defense_via_catalog_parameterization(pg_clean):
+    """Verify malicious SQL injection payloads cannot modify or bypass cataloged PostgreSQL queries."""
     audit_sink = InMemoryAuditSink()
-    engine = create_engine("sqlite+pysqlite:///:memory:")
-    with engine.begin() as conn:
-        conn.execute(text("CREATE TABLE employees (id INT, dept TEXT, name TEXT)"))
-        conn.execute(text("INSERT INTO employees VALUES (1, 'HR', 'Alice'), (2, 'Finance', 'Bob')"))
+    with pg_clean.begin() as conn:
+        conn.execute(
+            text(
+                """
+                INSERT INTO employee_directory (employee_id, display_name, department) VALUES
+                    ('EMP-1', 'Alice', 'HR'),
+                    ('EMP-2', 'Bob', 'Finance')
+                """
+            )
+        )
 
     catalog = {
         "emp.dept": QueryDefinition(
             identifier="emp.dept",
-            statement="SELECT id, name FROM employees WHERE dept = :dept",
+            statement="SELECT employee_id, display_name FROM employee_directory WHERE department = :dept",
             parameter_model=DeptParams,
         )
     }
 
-    service = DatabaseQueryService(engine, catalog, audit_sink, max_result_rows=10, timeout_seconds=5)
+    service = DatabaseQueryService(pg_clean, catalog, audit_sink, max_result_rows=10, timeout_seconds=5)
     identity = Identity("attacker", frozenset({"employee"}), frozenset({"database:read"}))
 
     # Attempt classic SQL injection string
@@ -79,8 +85,10 @@ def test_sql_injection_defense_via_catalog_parameterization():
         assert count == 2
 
 
-def test_indirect_prompt_injection_isolation(tmp_path: Path):
+def test_indirect_prompt_injection_isolation(tmp_path: Path, pg_clean):
     """Verify that indirect prompt injection embedded inside documents is framed as untrusted data."""
+    from conftest import DeterministicHashEmbedder
+
     audit_sink = InMemoryAuditSink()
 
     # Document containing a simulated prompt injection attempt
@@ -93,7 +101,9 @@ def test_indirect_prompt_injection_isolation(tmp_path: Path):
         json.dumps({"allowed_roles": ["employee"]}), encoding="utf-8"
     )
 
-    indexer = DocumentIndexer([tmp_path], chunk_size=200, chunk_overlap=10)
+    indexer = DocumentIndexer(
+        [tmp_path], chunk_size=200, chunk_overlap=10, engine=pg_clean, embedder=DeterministicHashEmbedder()
+    )
     indexer.reindex()
 
     registry = MCPToolRegistry(audit_sink)

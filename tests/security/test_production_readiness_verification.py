@@ -30,9 +30,7 @@ def make_production_settings(**overrides) -> Settings:
         "allowed_origins": ["https://intranet.company.internal"],
         "audit_log_path": Path("tests/production_audit.jsonl"),
         "session_expiry_minutes": 60,
-        "database_url": "sqlite:///./sample_db.sqlite3",
         "document_roots": [Path("./sample_docs")],
-        "auth_db_path": ":memory:",
         "llm_enabled": True,
         "llm_base_url": "http://127.0.0.1:11434/v1",
         "llm_allowed_hosts": ["127.0.0.1"],
@@ -89,9 +87,9 @@ def test_production_rejects_insecure_configurations():
         make_production_settings(audit_log_path=None)
 
 
-def test_production_instance_disables_all_demo_access():
+def test_production_instance_disables_all_demo_access(pg_url: str, pg_clean):
     """Verify a production application instance disables quick sign-in, rejects demo credentials, and unmounts dev routes."""
-    cfg = make_production_settings()
+    cfg = make_production_settings(database_url=pg_url)
     account_store = AccountStore(is_production=True)
     app = create_app(cfg, account_store=account_store)
     client = TestClient(app)
@@ -123,9 +121,9 @@ def test_production_instance_disables_all_demo_access():
     assert dev_token_res.status_code in {404, 405}
 
 
-def test_production_browser_cookies_and_csrf():
+def test_production_browser_cookies_and_csrf(pg_url: str, pg_clean):
     """Verify production browser login sets Secure cookies and requires CSRF protection."""
-    cfg = make_production_settings()
+    cfg = make_production_settings(database_url=pg_url)
     account_store = AccountStore(is_production=True)
     # Provision genuine production employee
     account_store.create_user("prod.alice", "ProductionPass2026!", "Alice Chen", ["engineer"])
@@ -161,9 +159,9 @@ def test_production_browser_cookies_and_csrf():
 # 2. Comprehensive Role-by-Query Authorization Matrix
 # ---------------------------------------------------------------------------
 
-def test_complete_role_by_query_authorization_matrix():
+def test_complete_role_by_query_authorization_matrix(pg_url: str, pg_clean):
     """Verify backend authorization across all 5 roles and all 3 SQL catalog queries."""
-    cfg = make_production_settings()
+    cfg = make_production_settings(database_url=pg_url)
     account_store = AccountStore(is_production=True)
 
     # Provision authentic test accounts for all 5 enterprise roles
@@ -204,7 +202,7 @@ def test_complete_role_by_query_authorization_matrix():
         )
         assert res_dir.status_code == 200, f"Role '{role}' failed to access directory.by_department"
         assert len(res_dir.json()["citations"]) > 0
-        assert "sample_db.sqlite3 [table: employee_directory]" in res_dir.json()["citations"][0]["filename"]
+        assert "postgresql [query: directory.by_department]" in res_dir.json()["citations"][0]["filename"]
 
         # Query 2: hr.employee_records
         res_hr = client.post(
@@ -229,9 +227,9 @@ def test_complete_role_by_query_authorization_matrix():
             assert res_eng.status_code == 403, f"Role '{role}' must be forbidden from engineering.system_inventory"
 
 
-def test_document_search_acl_isolation_matrix():
+def test_document_search_acl_isolation_matrix(pg_url: str, pg_clean):
     """Verify document search ACLs strictly isolate confidential documents across roles."""
-    cfg = make_production_settings()
+    cfg = make_production_settings(database_url=pg_url)
     account_store = AccountStore(is_production=True)
     users = {
         "employee": account_store.create_user("emp.bob", "EmpPass12345!", "Bob Smith", ["employee"]),

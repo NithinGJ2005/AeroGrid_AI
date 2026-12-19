@@ -10,7 +10,7 @@ from pathlib import Path
 import jwt
 import pytest
 from pydantic import BaseModel, Field
-from sqlalchemy import create_engine, text
+from sqlalchemy import text
 from starlette.testclient import TestClient
 
 from app.audit import InMemoryAuditSink, JsonlAuditSink, new_event
@@ -41,43 +41,45 @@ def test_bounded_ttl_cache_lru_and_expiry():
     assert cache.misses >= 2
 
 
-def test_document_indexer_no_duplicate_ram_and_acl_isolated_cache(tmp_path: Path):
+def test_document_indexer_no_duplicate_ram_and_acl_isolated_cache(tmp_path: Path, pg_clean):
+    from conftest import DeterministicHashEmbedder
+
     doc = tmp_path / "benefits.md"
     doc.write_text("Dental benefits cover 100 percent.", encoding="utf-8")
     doc.with_suffix(".md.acl.json").write_text(json.dumps({"allowed_roles": ["employee"]}), encoding="utf-8")
 
-    indexer = DocumentIndexer([tmp_path], 200, 20)
+    indexer = DocumentIndexer([tmp_path], 200, 20, engine=pg_clean, embedder=DeterministicHashEmbedder())
     indexer.reindex()
     assert not hasattr(indexer, "_documents")  # No duplicate Python chunk/document RAM
 
     emp = Identity("u1", frozenset({"employee"}), frozenset({"documents:search"}))
     guest = Identity("u2", frozenset({"guest"}), frozenset({"documents:search"}))
 
-    res1 = indexer.search("dental benefits", emp)
+    res1 = indexer.search_documents("dental benefits", emp)
     assert len(res1) == 1
     assert indexer._search_cache.misses == 1
 
-    # Second identical search hits cache
-    res2 = indexer.search("dental benefits", emp)
+    res2 = indexer.search_documents("dental benefits", emp)
     assert len(res2) == 1
     assert indexer._search_cache.hits == 1
 
-    # Different role must NOT hit employee's cached result
-    assert indexer.search("dental benefits", guest) == []
+    assert indexer.search_documents("dental benefits", guest) == []
 
-    # Reindex clears search cache
     indexer.reindex()
     assert len(indexer._search_cache) == 0
 
 
-def test_database_service_cache_respects_rbac_before_hit():
+def test_database_service_cache_respects_rbac_before_hit(pg_clean):
     class DeptParams(BaseModel):
         department: str = Field(min_length=1)
 
-    engine = create_engine("sqlite+pysqlite:///:memory:")
-    with engine.begin() as conn:
-        conn.execute(text("CREATE TABLE employee_directory (employee_id TEXT, display_name TEXT, department TEXT)"))
-        conn.execute(text("INSERT INTO employee_directory VALUES ('EMP-1', 'Alice', 'Engineering')"))
+    with pg_clean.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO employee_directory (employee_id, display_name, department) "
+                "VALUES ('EMP-1', 'Alice', 'Engineering')"
+            )
+        )
 
     audit_sink = InMemoryAuditSink(max_events=5)
     catalog = {
@@ -88,7 +90,7 @@ def test_database_service_cache_respects_rbac_before_hit():
             required_permission="hr:read",
         )
     }
-    svc = DatabaseQueryService(engine, catalog, audit_sink, max_result_rows=10, timeout_seconds=5)
+    svc = DatabaseQueryService(pg_clean, catalog, audit_sink, max_result_rows=10, timeout_seconds=5)
     hr_user = Identity("david", frozenset({"hr"}), frozenset({"hr:read"}))
     emp_user = Identity("bob", frozenset({"employee"}), frozenset({"database:read"}))
 
@@ -119,8 +121,9 @@ def test_audit_sinks_bounded_ram_and_persistent_jsonl_flush(tmp_path: Path):
     assert len(lines) == 2
 
 
-def test_account_store_single_roundtrip_auth_state(tmp_path: Path):
-    store = AccountStore(tmp_path / "auth.sqlite3", is_production=False, iterations=100_000)
+def test_account_store_single_roundtrip_auth_state(pg_clean):
+    store = AccountStore(engine=pg_clean, is_production=False, iterations=100_000)
+    store.seed_default_accounts()
     revoked, account = store.get_auth_state("alice.chen", "jti-1")
     assert revoked is False
     assert account is not None and account.username == "alice.chen"
@@ -130,7 +133,7 @@ def test_account_store_single_roundtrip_auth_state(tmp_path: Path):
     assert revoked2 is True
 
 
-def test_guardrails_input_output_and_conversation_id_validation():
+def test_guardrails_input_output_and_conversation_id_validation(pg_url: str):
     # Strips zero-width/bidi/control characters
     cleaned = sanitize_user_input("Hello\u200b\u202e world\x07!")
     assert cleaned == "Hello world!"
@@ -156,6 +159,7 @@ def test_guardrails_input_output_and_conversation_id_validation():
         secret_key="k" * 32,
         dev_auth_signing_key="s" * 32,
         enable_development_auth=True,
+        database_url=pg_url,
         llm_enabled=False,
         role_permission_map={"employee": ["chat:use"]},
     )
@@ -179,10 +183,15 @@ def test_guardrails_input_output_and_conversation_id_validation():
     assert bad.status_code == 422
 
 
-def test_metrics_exposes_cache_stats_and_pure_asgi_headers(tmp_path: Path):
+def test_metrics_exposes_cache_stats_and_pure_asgi_headers(tmp_path: Path, pg_url: str, pg_clean):
+    from conftest import DeterministicHashEmbedder
+
     doc = tmp_path / "policy.md"
     doc.write_text("Annual leave is 25 days.", encoding="utf-8")
     doc.with_suffix(".md.acl.json").write_text(json.dumps({"allowed_roles": ["employee"]}), encoding="utf-8")
+
+    indexer = DocumentIndexer([tmp_path], 200, 20, engine=pg_clean, embedder=DeterministicHashEmbedder())
+    indexer.reindex()
 
     cfg = Settings(
         _env_file=None,
@@ -190,6 +199,7 @@ def test_metrics_exposes_cache_stats_and_pure_asgi_headers(tmp_path: Path):
         secret_key="k" * 32,
         dev_auth_signing_key="s" * 32,
         enable_development_auth=True,
+        database_url=pg_url,
         llm_enabled=False,
         document_roots=[tmp_path],
         role_permission_map={
@@ -197,7 +207,7 @@ def test_metrics_exposes_cache_stats_and_pure_asgi_headers(tmp_path: Path):
             "admin": ["chat:use", "admin:diagnostics"],
         },
     )
-    app = create_app(cfg)
+    app = create_app(cfg, document_indexer=indexer)
     with TestClient(app) as client:
         emp_token = jwt.encode(
             {

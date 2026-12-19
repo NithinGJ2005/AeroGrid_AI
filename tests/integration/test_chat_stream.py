@@ -20,15 +20,17 @@ from app.main import create_app
 from app.orchestration.mcp import DocumentSearchMCPTool, MCPToolRegistry
 from app.orchestration.memory import ConversationStore
 from app.orchestration.service import IntranetAssistantService
+from conftest import DeterministicHashEmbedder
 
 
-def make_stream_settings() -> Settings:
+def make_stream_settings(database_url: str | None = None) -> Settings:
     return Settings(
         _env_file=None,
         app_env="test",
         secret_key="k" * 32,
         dev_auth_signing_key="s" * 32,
         enable_development_auth=True,
+        database_url=database_url,
         llm_enabled=True,
         llm_base_url="http://llm.internal:8000/v1",
         llm_allowed_hosts=["llm.internal"],
@@ -67,8 +69,8 @@ def parse_sse_events(body_text: str) -> list[tuple[str, dict[str, Any]]]:
     return events
 
 
-def build_streaming_app(tmp_path: Path, handler):
-    cfg = make_stream_settings()
+def build_streaming_app(tmp_path: Path, handler, pg_url: str, pg_clean):
+    cfg = make_stream_settings(database_url=pg_url)
     audit_sink = InMemoryAuditSink()
 
     doc = tmp_path / "security_policy.md"
@@ -76,7 +78,9 @@ def build_streaming_app(tmp_path: Path, handler):
     doc.with_suffix(".md.acl.json").write_text(
         json.dumps({"allowed_roles": ["employee"]}), encoding="utf-8"
     )
-    indexer = DocumentIndexer([tmp_path], 200, 20)
+    indexer = DocumentIndexer(
+        [tmp_path], 200, 20, engine=pg_clean, embedder=DeterministicHashEmbedder()
+    )
     indexer.reindex()
 
     registry = MCPToolRegistry(audit_sink)
@@ -87,7 +91,7 @@ def build_streaming_app(tmp_path: Path, handler):
     sync_client = httpx.Client(transport=transport)
     llm_client = LocalLLMClient(cfg, client=sync_client, async_client=async_client)
 
-    conv_store = ConversationStore(":memory:")
+    conv_store = ConversationStore(engine=pg_clean)
     app = create_app(
         settings=cfg,
         llm_client=llm_client,
@@ -101,11 +105,11 @@ def build_streaming_app(tmp_path: Path, handler):
     return cfg, TestClient(app), conv_store
 
 
-def test_stream_auth_and_overload_boundaries(tmp_path: Path):
+def test_stream_auth_and_overload_boundaries(tmp_path: Path, pg_url: str, pg_clean):
     def overload_handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(429, request=request)
 
-    cfg, client, _ = build_streaming_app(tmp_path, overload_handler)
+    cfg, client, _ = build_streaming_app(tmp_path, overload_handler, pg_url, pg_clean)
 
     # Unauthenticated -> 401
     assert client.post("/api/v1/chat/stream", json={"message": "Hi"}).status_code == 401
@@ -121,7 +125,7 @@ def test_stream_auth_and_overload_boundaries(tmp_path: Path):
     assert overload_res.json()["error"] == "service_overloaded"
 
 
-def test_stream_tool_hop_tokens_citations_and_persistence(tmp_path: Path):
+def test_stream_tool_hop_tokens_citations_and_persistence(tmp_path: Path, pg_url: str, pg_clean):
     call_index = {"n": 0}
 
     def tool_and_stream_handler(request: httpx.Request) -> httpx.Response:
@@ -157,7 +161,7 @@ def test_stream_tool_hop_tokens_citations_and_persistence(tmp_path: Path):
             content=sse_bytes,
         )
 
-    cfg, client, conv_store = build_streaming_app(tmp_path, tool_and_stream_handler)
+    cfg, client, conv_store = build_streaming_app(tmp_path, tool_and_stream_handler, pg_url, pg_clean)
     alice_headers = {"Authorization": f"Bearer {make_token(cfg, 'alice', ['employee'])}"}
     bob_headers = {"Authorization": f"Bearer {make_token(cfg, 'bob', ['employee'])}"}
 

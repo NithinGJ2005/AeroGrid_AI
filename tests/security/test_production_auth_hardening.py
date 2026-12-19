@@ -36,9 +36,7 @@ def make_test_settings(**overrides) -> Settings:
         "enable_development_auth": True,
         "auth_mode": "local",
         "session_expiry_minutes": 60,
-        "database_url": "sqlite:///./sample_db.sqlite3",
         "document_roots": [Path("./sample_docs")],
-        "auth_db_path": ":memory:",
         "role_permission_map": {
             "employee": ["chat:use", "documents:search", "database:read"],
             "engineer": ["chat:use", "documents:search", "database:read", "engineering:read"],
@@ -58,9 +56,9 @@ def make_test_settings(**overrides) -> Settings:
     return Settings(_env_file=None, **values)
 
 
-def test_employee_login_with_valid_credentials():
+def test_employee_login_with_valid_credentials(pg_url: str, pg_clean):
     """Verify employee can log in with username and password, receiving token and cookie."""
-    cfg = make_test_settings()
+    cfg = make_test_settings(database_url=pg_url)
     app = create_app(cfg)
     client = TestClient(app)
 
@@ -77,9 +75,9 @@ def test_employee_login_with_valid_credentials():
     assert "assistant_session" in response.cookies
 
 
-def test_employee_login_with_invalid_credentials_rejected():
+def test_employee_login_with_invalid_credentials_rejected(pg_url: str, pg_clean):
     """Verify bad password returns 401 and does not issue a session."""
-    cfg = make_test_settings()
+    cfg = make_test_settings(database_url=pg_url)
     app = create_app(cfg)
     client = TestClient(app)
 
@@ -91,9 +89,9 @@ def test_employee_login_with_invalid_credentials_rejected():
     assert "assistant_session" not in response.cookies
 
 
-def test_brute_force_lockout_after_five_failed_attempts():
+def test_brute_force_lockout_after_five_failed_attempts(pg_url: str, pg_clean):
     """Verify account is temporarily locked out after 5 consecutive failed logins."""
-    cfg = make_test_settings()
+    cfg = make_test_settings(database_url=pg_url)
     account_store = AccountStore()
     app = create_app(cfg, account_store=account_store)
     client = TestClient(app)
@@ -114,9 +112,9 @@ def test_brute_force_lockout_after_five_failed_attempts():
     assert locked_res.status_code == 401
 
 
-def test_cookie_session_authenticates_protected_endpoints():
+def test_cookie_session_authenticates_protected_endpoints(pg_url: str, pg_clean):
     """Verify session cookie allows seamless authentication without manual token entry."""
-    cfg = make_test_settings()
+    cfg = make_test_settings(database_url=pg_url)
     app = create_app(cfg)
     client = TestClient(app)
 
@@ -137,9 +135,9 @@ def test_cookie_session_authenticates_protected_endpoints():
     assert "engineering:read" in data["permissions"]
 
 
-def test_logout_revokes_session():
+def test_logout_revokes_session(pg_url: str, pg_clean):
     """Verify logout invalidates the session token immediately."""
-    cfg = make_test_settings()
+    cfg = make_test_settings(database_url=pg_url)
     app = create_app(cfg)
     client = TestClient(app)
 
@@ -164,9 +162,9 @@ def test_logout_revokes_session():
     assert revoked_res.status_code == 401
 
 
-def test_administrative_account_deactivation_immediate_effect():
+def test_administrative_account_deactivation_immediate_effect(pg_url: str, pg_clean):
     """Verify deactivating an account terminates active sessions on next request."""
-    cfg = make_test_settings()
+    cfg = make_test_settings(database_url=pg_url)
     account_store = AccountStore()
     app = create_app(cfg, account_store=account_store)
     client = TestClient(app)
@@ -190,9 +188,9 @@ def test_administrative_account_deactivation_immediate_effect():
     assert deactivated_res.status_code == 401
 
 
-def test_administrative_role_update_immediate_effect():
+def test_administrative_role_update_immediate_effect(pg_url: str, pg_clean):
     """Verify changing roles immediately updates permissions on subsequent requests."""
-    cfg = make_test_settings()
+    cfg = make_test_settings(database_url=pg_url)
     account_store = AccountStore()
     app = create_app(cfg, account_store=account_store)
     client = TestClient(app)
@@ -218,9 +216,9 @@ def test_administrative_role_update_immediate_effect():
     assert "engineering:read" in me_after["permissions"]
 
 
-def test_csrf_protection_on_cross_site_cookie_mutation():
+def test_csrf_protection_on_cross_site_cookie_mutation(pg_url: str, pg_clean):
     """Verify mutating request using only session cookie with cross-site Sec-Fetch-Site is blocked."""
-    cfg = make_test_settings()
+    cfg = make_test_settings(database_url=pg_url)
     app = create_app(cfg)
     client = TestClient(app)
 
@@ -240,9 +238,9 @@ def test_csrf_protection_on_cross_site_cookie_mutation():
     assert res.json()["error"] == "forbidden"
 
 
-def test_departmental_database_query_boundaries():
+def test_departmental_database_query_boundaries(pg_url: str, pg_clean):
     """Verify departmental isolation on catalog queries (HR vs Engineer)."""
-    cfg = make_test_settings()
+    cfg = make_test_settings(database_url=pg_url)
     app = create_app(cfg)
     client = TestClient(app)
 
@@ -293,9 +291,9 @@ def test_departmental_database_query_boundaries():
     assert hr_on_eng.status_code == 403
 
 
-def test_administrative_user_provisioning_access_control():
+def test_administrative_user_provisioning_access_control(pg_url: str, pg_clean):
     """Verify only admin identity can access user provisioning endpoints."""
-    cfg = make_test_settings()
+    cfg = make_test_settings(database_url=pg_url)
     app = create_app(cfg)
     client = TestClient(app)
 
@@ -355,7 +353,7 @@ def test_administrative_user_provisioning_access_control():
     assert charlie_login.status_code == 200
 
 
-def test_production_mode_disables_dev_token_endpoint():
+def test_production_mode_disables_dev_token_endpoint(pg_url: str, pg_clean):
     """Verify that in production mode, /api/v1/auth/dev-token is not registered."""
     cfg = make_test_settings(
         app_env="production",
@@ -369,7 +367,7 @@ def test_production_mode_disables_dev_token_endpoint():
         llm_enabled=True,
         llm_base_url="http://127.0.0.1:11434/v1",
         llm_allowed_hosts=["127.0.0.1"],
-    )
+     database_url=pg_url)
     app = create_app(cfg)
     client = TestClient(app)
 
@@ -378,9 +376,9 @@ def test_production_mode_disables_dev_token_endpoint():
     assert res.status_code in {404, 405}
 
 
-def test_departmental_document_retrieval_isolation():
+def test_departmental_document_retrieval_isolation(pg_url: str, pg_clean):
     """Verify document search strictly enforces ACLs: engineers cannot see HR docs, HR cannot see Eng docs."""
-    cfg = make_test_settings()
+    cfg = make_test_settings(database_url=pg_url)
     app = create_app(cfg)
     client = TestClient(app)
 
@@ -446,9 +444,9 @@ def test_departmental_document_retrieval_isolation():
     assert "No matching documents found" in hr_eng_body["content"]
 
 
-def test_immediate_account_deactivation_terminates_active_token():
+def test_immediate_account_deactivation_terminates_active_token(pg_url: str, pg_clean):
     """Verify that an active JWT token is immediately rejected if the user account is deactivated."""
-    cfg = make_test_settings()
+    cfg = make_test_settings(database_url=pg_url)
     account_store = AccountStore()
     app = create_app(cfg, account_store=account_store)
     client = TestClient(app)
@@ -473,9 +471,9 @@ def test_immediate_account_deactivation_terminates_active_token():
     assert failed_res.json()["error"] == "authentication_required"
 
 
-def test_revoked_session_and_unauthenticated_requests_blocked():
+def test_revoked_session_and_unauthenticated_requests_blocked(pg_url: str, pg_clean):
     """Verify unauthenticated requests and tokens revoked via logout are rejected with 401."""
-    cfg = make_test_settings()
+    cfg = make_test_settings(database_url=pg_url)
     app = create_app(cfg)
     client = TestClient(app)
 

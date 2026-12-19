@@ -1,11 +1,9 @@
-"""Real unmocked integration tests against the 6-table, 1,233-row enterprise SQLite database."""
+"""Real unmocked integration tests against the 6-table, 1,233-row enterprise PostgreSQL database."""
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import pytest
-from sqlalchemy import text
+from sqlalchemy import Engine
 
 from app.audit import InMemoryAuditSink
 from app.auth.service import Identity
@@ -17,27 +15,29 @@ from app.db.service import (
     create_read_only_engine,
     validate_catalog_static_safety,
 )
-from scripts.seed_enterprise_db import seed_database
+from scripts.seed_enterprise_db import seed_enterprise_database
 
 
-@pytest.fixture(scope="module")
-def real_enterprise_db(tmp_path_factory: pytest.TempPathFactory):
-    db_file: Path = tmp_path_factory.mktemp("enterprise") / "enterprise.sqlite3"
-    counts = seed_database(db_file, seed=42)
-    engine = create_read_only_engine(f"sqlite:///{db_file.as_posix()}")
+@pytest.fixture
+def real_enterprise_db(pg_url: str, pg_clean: Engine):
+    counts = seed_enterprise_database(pg_clean, seed=42)
+    ro_engine = create_read_only_engine(pg_url, pool_size=2, max_overflow=2)
     audit_sink = InMemoryAuditSink()
     svc = DatabaseQueryService(
-        engine=engine,
+        engine=ro_engine,
         catalog=ENTERPRISE_QUERY_CATALOG,
         audit_sink=audit_sink,
         max_result_rows=50,
         timeout_seconds=5,
     )
-    return svc, engine, counts, audit_sink
+    try:
+        yield svc, ro_engine, counts, audit_sink
+    finally:
+        ro_engine.dispose()
 
 
 def test_seeded_enterprise_schema_counts_and_static_safety(real_enterprise_db) -> None:
-    _, engine, counts, _ = real_enterprise_db
+    _, _, counts, _ = real_enterprise_db
     assert counts == {
         "departments": 8,
         "employees": 150,
@@ -48,9 +48,6 @@ def test_seeded_enterprise_schema_counts_and_static_safety(real_enterprise_db) -
     }
     assert sum(counts.values()) == 1233
     validate_catalog_static_safety(ENTERPRISE_QUERY_CATALOG)
-
-    with engine.connect() as conn:
-        assert conn.execute(text("PRAGMA foreign_key_check")).fetchall() == []
 
 
 def test_self_service_identity_isolation_and_smuggling_block(real_enterprise_db) -> None:
@@ -72,7 +69,6 @@ def test_self_service_identity_isolation_and_smuggling_block(real_enterprise_db)
         {r["ticket_key"] for r in bob_tickets.rows}
     )
 
-    # Department-scoped tickets return distinct OPS vs ENG rows
     ops_dept = svc.execute("my.department_open_tickets", {"limit": 25}, alice, "req-d1")
     eng_dept = svc.execute("my.department_open_tickets", {"limit": 25}, bob, "req-d2")
     assert ops_dept.rows and eng_dept.rows
@@ -80,7 +76,6 @@ def test_self_service_identity_isolation_and_smuggling_block(real_enterprise_db)
         {r["ticket_key"] for r in eng_dept.rows}
     )
 
-    # Smuggling attempts are blocked
     for evil in (
         {"ctx_sub": "bob.engineer", "fiscal_year": 2026},
         {"CTX_DEPARTMENT": "ENG", "limit": 10},
@@ -98,12 +93,10 @@ def test_like_escaping_and_role_scoped_enterprise_queries(real_enterprise_db) ->
     carol = Identity("carol.hr", frozenset({"hr"}), frozenset({"database:read", "hr:read"}), department="HR")
     admin = Identity("admin.root", frozenset({"admin"}), frozenset({"database:read", "admin:diagnostics", "hr:read", "engineering:read"}), department="SEC")
 
-    # Exact substring match finds Alice Rivera, while wildcard storm '%' returns 0 rows
     found = svc.execute("enterprise.employee_directory_search", {"search_pattern": "Rivera"}, alice, "req-dir1")
     assert any(r["sub"] == "alice.employee" for r in found.rows)
     assert svc.execute("enterprise.employee_directory_search", {"search_pattern": "%_%"}, alice, "req-dir2").rows == []
 
-    # RBAC enforced on engineering, HR, and finance queries
     with pytest.raises(DatabasePermissionError):
         svc.execute("engineering.service_catalog", {"tier": "tier0"}, alice, "req-eng-deny")
     with pytest.raises(DatabasePermissionError):
@@ -111,13 +104,12 @@ def test_like_escaping_and_role_scoped_enterprise_queries(real_enterprise_db) ->
     with pytest.raises(DatabasePermissionError):
         svc.execute("finance.budget_approvals", {"fiscal_quarter": "2026-Q4"}, alice, "req-fin-deny")
 
-    # Authorized calls succeed with real relational rows & runbook links
     eng_svcs = svc.execute("engineering.service_catalog", {"tier": "tier0", "environment": "prod"}, bob, "req-eng-ok")
     assert len(eng_svcs.rows) >= 1
     assert eng_svcs.rows[0]["runbook_doc_id"].startswith("runbooks/svc-core-")
 
     hr_summary = svc.execute("hr.department_leave_summary", {"fiscal_year": 2026, "department_code": "ENG"}, carol, "req-hr-ok")
-    assert len(hr_summary.rows) == 3  # pto, sick, parental
+    assert len(hr_summary.rows) == 3
 
     budgets = svc.execute("finance.budget_approvals", {"fiscal_quarter": "2026-Q4", "status": "approved"}, admin, "req-fin-ok")
     assert len(budgets.rows) >= 1

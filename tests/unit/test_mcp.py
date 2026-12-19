@@ -3,7 +3,9 @@ from pathlib import Path
 
 import pytest
 from pydantic import BaseModel, Field
-from sqlalchemy import create_engine, text
+from sqlalchemy import text
+
+from conftest import DeterministicHashEmbedder
 
 from app.audit import InMemoryAuditSink
 from app.auth.service import Identity
@@ -30,31 +32,39 @@ def audit_sink():
 
 
 @pytest.fixture
-def doc_indexer(tmp_path: Path):
+def doc_indexer(tmp_path: Path, pg_clean):
     doc_file = tmp_path / "handbook.md"
     doc_file.write_text("Remote work is permitted two days per week.", encoding="utf-8")
     doc_file.with_suffix(".md.acl.json").write_text(
         json.dumps({"allowed_roles": ["employee"]}), encoding="utf-8"
     )
-    indexer = DocumentIndexer([tmp_path], chunk_size=100, chunk_overlap=10)
+    indexer = DocumentIndexer(
+        [tmp_path], chunk_size=100, chunk_overlap=10, engine=pg_clean, embedder=DeterministicHashEmbedder()
+    )
     indexer.reindex()
     return indexer
 
 
 @pytest.fixture
-def db_service(audit_sink):
-    engine = create_engine("sqlite+pysqlite:///:memory:")
-    with engine.begin() as conn:
-        conn.execute(text("CREATE TABLE staff (id INT, dept TEXT, name TEXT)"))
-        conn.execute(text("INSERT INTO staff VALUES (1, 'Engineering', 'Alice'), (2, 'Engineering', 'Bob')"))
+def db_service(audit_sink, pg_clean):
+    with pg_clean.begin() as conn:
+        conn.execute(
+            text(
+                """
+                INSERT INTO employee_directory (employee_id, display_name, department) VALUES
+                    ('EMP-1', 'Alice', 'Engineering'),
+                    ('EMP-2', 'Bob', 'Engineering')
+                """
+            )
+        )
     catalog = {
         "staff.by_dept": QueryDefinition(
             identifier="staff.by_dept",
-            statement="SELECT id, name FROM staff WHERE dept = :dept ORDER BY name",
+            statement="SELECT employee_id AS id, display_name AS name FROM employee_directory WHERE department = :dept ORDER BY display_name",
             parameter_model=SampleParams,
         )
     }
-    return DatabaseQueryService(engine, catalog, audit_sink, max_result_rows=10, timeout_seconds=5)
+    return DatabaseQueryService(pg_clean, catalog, audit_sink, max_result_rows=10, timeout_seconds=5)
 
 
 def make_identity(*permissions: str, roles: tuple[str, ...] = ("employee",)) -> Identity:

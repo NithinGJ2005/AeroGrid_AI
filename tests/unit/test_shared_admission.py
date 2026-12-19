@@ -1,18 +1,18 @@
-"""Unit tests for shared cross-process SQLite WAL and Redis Lua LLM admission control."""
+"""Tests for shared cross-process PostgreSQL advisory-lock and Redis Lua LLM admission control."""
 
 from __future__ import annotations
 
 import asyncio
 import time
-from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
 from pydantic import ValidationError
+from sqlalchemy import Engine
 
 from app.config import Settings
-from app.llm.admission import RedisLeaseAdmission, SharedSqliteAdmission
+from app.llm.admission import PostgresAdmission, RedisLeaseAdmission
 from app.llm.service import ChatMessage, InferenceOverloaded, LocalLLMClient
 
 
@@ -33,11 +33,17 @@ def make_settings(**overrides) -> Settings:
     return Settings(_env_file=None, **values)
 
 
-def test_settings_allows_high_web_concurrency_with_shared_admission(tmp_path: Path):
+def test_settings_allows_high_web_concurrency_with_shared_admission():
     # Local backend still rejects web_concurrency > llm_max_concurrent_generations
     with pytest.raises(ValidationError, match="exceeds LLM_MAX_CONCURRENT_GENERATIONS"):
         make_settings(
             web_concurrency=4, llm_max_concurrent_generations=2, llm_admission_backend="local"
+        )
+
+    # Postgres backend requires DATABASE_URL
+    with pytest.raises(ValidationError, match="DATABASE_URL"):
+        make_settings(
+            web_concurrency=4, llm_max_concurrent_generations=2, llm_admission_backend="postgres"
         )
 
     # Redis backend requires REDIS_URL
@@ -46,14 +52,13 @@ def test_settings_allows_high_web_concurrency_with_shared_admission(tmp_path: Pa
             web_concurrency=4, llm_max_concurrent_generations=2, llm_admission_backend="redis"
         )
 
-    # Shared sqlite / redis backends decouple web_concurrency from GPU slots
-    cfg_sqlite = make_settings(
+    cfg_pg = make_settings(
         web_concurrency=4,
         llm_max_concurrent_generations=2,
-        llm_admission_backend="sqlite",
-        llm_admission_db_path=tmp_path / "admission.sqlite3",
+        llm_admission_backend="postgres",
+        database_url="postgresql+psycopg://aerogrid:test@127.0.0.1:5432/aerogrid_test",
     )
-    assert cfg_sqlite.web_concurrency == 4
+    assert cfg_pg.web_concurrency == 4
 
     cfg_redis = make_settings(
         web_concurrency=8,
@@ -65,28 +70,23 @@ def test_settings_allows_high_web_concurrency_with_shared_admission(tmp_path: Pa
 
 
 @pytest.mark.anyio
-async def test_shared_sqlite_admission_enforces_global_cap_across_workers(tmp_path: Path):
-    db_path = tmp_path / "shared_admission.sqlite3"
-    worker1 = SharedSqliteAdmission(db_path, max_in_flight=2, max_queue_depth=1, max_wait_seconds=1)
-    worker2 = SharedSqliteAdmission(db_path, max_in_flight=2, max_queue_depth=1, max_wait_seconds=1)
+async def test_postgres_admission_enforces_global_cap_across_workers(pg_clean: Engine):
+    worker1 = PostgresAdmission(engine=pg_clean, max_in_flight=2, max_queue_depth=1, max_wait_seconds=1)
+    worker2 = PostgresAdmission(engine=pg_clean, max_in_flight=2, max_queue_depth=1, max_wait_seconds=1)
 
-    # Worker 1 claims 1 slot, Worker 2 claims 1 slot -> global 2/2 full
     lease1 = await worker1.acquire_async()
     lease2 = await worker2.acquire_async()
     assert worker1.snapshot().in_flight == 2
 
-    # Worker 1 queues 1 waiter (fills global queue depth=1)
     queued_task = asyncio.create_task(worker1.acquire_async())
-    await asyncio.sleep(0.06)
+    await asyncio.sleep(0.08)
     assert worker2.snapshot().queue_depth == 1
 
-    # Worker 2 sees global queue is full and rejects immediately
     with pytest.raises(InferenceOverloaded, match="queue is full"):
         await worker2.acquire_async()
 
-    # Worker 2 releases its slot -> Worker 1's queued waiter claims it
     worker2.release(succeeded=True, latency_seconds=0.1, lease_id=lease2)
-    lease3 = await asyncio.wait_for(queued_task, timeout=1.0)
+    lease3 = await asyncio.wait_for(queued_task, timeout=2.0)
     assert worker1.snapshot().in_flight == 2
 
     worker1.release(succeeded=True, latency_seconds=0.05, lease_id=lease1)
@@ -98,36 +98,33 @@ async def test_shared_sqlite_admission_enforces_global_cap_across_workers(tmp_pa
     assert snap.rejected == 1
 
 
-def test_shared_sqlite_admission_recovers_crashed_worker_lease_after_ttl(tmp_path: Path):
-    db_path = tmp_path / "lease_expiry.sqlite3"
-    crashed_worker = SharedSqliteAdmission(
-        db_path, max_in_flight=1, max_queue_depth=0, max_wait_seconds=0, lease_ttl_seconds=0.05
+def test_postgres_admission_recovers_crashed_worker_lease_after_ttl(pg_clean: Engine):
+    crashed_worker = PostgresAdmission(
+        engine=pg_clean, max_in_flight=1, max_queue_depth=0, max_wait_seconds=0, lease_ttl_seconds=0.05
     )
-    healthy_worker = SharedSqliteAdmission(
-        db_path, max_in_flight=1, max_queue_depth=0, max_wait_seconds=0, lease_ttl_seconds=5
+    healthy_worker = PostgresAdmission(
+        engine=pg_clean, max_in_flight=1, max_queue_depth=0, max_wait_seconds=0, lease_ttl_seconds=5
     )
 
-    # Crashed worker acquires slot and never releases it
     crashed_worker.acquire()
     assert healthy_worker.snapshot().in_flight == 1
 
     time.sleep(0.08)
-    # Expired lease is purged automatically so healthy worker acquires cleanly
     lease = healthy_worker.acquire()
     assert healthy_worker.snapshot().in_flight == 1
     healthy_worker.release(succeeded=True, latency_seconds=0.01, lease_id=lease)
     assert healthy_worker.snapshot().in_flight == 0
 
 
-def test_local_llm_client_with_sqlite_shared_admission(tmp_path: Path):
-    db_path = tmp_path / "client_shared.sqlite3"
+def test_local_llm_client_with_postgres_shared_admission(pg_url: str, pg_clean: Engine):
+    del pg_clean
     cfg = make_settings(
         web_concurrency=4,
         llm_max_concurrent_generations=1,
         llm_max_queue_depth=0,
         llm_max_queue_wait_seconds=0,
-        llm_admission_backend="sqlite",
-        llm_admission_db_path=db_path,
+        llm_admission_backend="postgres",
+        database_url=pg_url,
     )
 
     def ok_handler(request: httpx.Request) -> httpx.Response:

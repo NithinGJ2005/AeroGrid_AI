@@ -7,7 +7,9 @@ import httpx
 import jwt
 import pytest
 from pydantic import BaseModel, Field
-from sqlalchemy import create_engine, text
+from sqlalchemy import text
+
+from conftest import DeterministicHashEmbedder
 from starlette.testclient import TestClient
 
 from app.audit import InMemoryAuditSink
@@ -25,13 +27,14 @@ from app.orchestration.mcp import (
 from app.orchestration.service import IntranetAssistantService
 
 
-def settings() -> Settings:
+def settings(database_url: str | None = None) -> Settings:
     return Settings(
         _env_file=None,
         app_env="test",
         secret_key="k" * 32,
         dev_auth_signing_key="s" * 32,
         enable_development_auth=True,
+        database_url=database_url,
         llm_enabled=True,
         llm_base_url="http://llm.internal:8000/v1",
         llm_allowed_hosts=["llm.internal"],
@@ -86,8 +89,8 @@ class StaffParams(BaseModel):
 
 
 @pytest.fixture
-def app_client(tmp_path: Path):
-    cfg = settings()
+def app_client(tmp_path: Path, pg_url: str, pg_clean):
+    cfg = settings(database_url=pg_url)
     audit_sink = InMemoryAuditSink()
 
     # Create test document
@@ -96,22 +99,27 @@ def app_client(tmp_path: Path):
     doc.with_suffix(".md.acl.json").write_text(
         json.dumps({"allowed_roles": ["employee"]}), encoding="utf-8"
     )
-    indexer = DocumentIndexer([tmp_path], 100, 10)
+    indexer = DocumentIndexer(
+        [tmp_path], 100, 10, engine=pg_clean, embedder=DeterministicHashEmbedder()
+    )
     indexer.reindex()
 
-    # Create test database
-    engine = create_engine("sqlite+pysqlite:///:memory:")
-    with engine.begin() as conn:
-        conn.execute(text("CREATE TABLE staff (dept TEXT, name TEXT)"))
-        conn.execute(text("INSERT INTO staff VALUES ('IT', 'Bob')"))
+    # Create test database (PostgreSQL)
+    with pg_clean.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO employee_directory (employee_id, display_name, department) "
+                "VALUES ('EMP-IT-1', 'Bob', 'IT')"
+            )
+        )
     catalog = {
         "staff.by_dept": QueryDefinition(
             identifier="staff.by_dept",
-            statement="SELECT dept, name FROM staff WHERE dept = :dept",
+            statement="SELECT department AS dept, display_name AS name FROM employee_directory WHERE department = :dept",
             parameter_model=StaffParams,
         )
     }
-    db_service = DatabaseQueryService(engine, catalog, audit_sink, 10, 5)
+    db_service = DatabaseQueryService(pg_clean, catalog, audit_sink, 10, 5)
 
     registry = MCPToolRegistry(audit_sink)
     registry.register(DocumentSearchMCPTool(indexer, audit_sink))
