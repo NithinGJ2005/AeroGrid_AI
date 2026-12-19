@@ -22,7 +22,7 @@ from app.audit import InMemoryAuditSink, JsonlAuditSink, new_event
 from app.auth.accounts import AccountStore, SessionRevocationStore
 from app.auth.service import Identity, bearer_token, build_authenticator
 from app.config import Environment, Settings, get_settings
-from app.db.catalog import SAMPLE_QUERY_CATALOG
+from app.db.catalog import ENTERPRISE_QUERY_CATALOG, SAMPLE_QUERY_CATALOG
 from app.db.service import DatabaseQueryService, create_read_only_engine
 from app.documents.service import DocumentIndexer
 from app.llm.service import InferenceOverloaded, InferenceUnavailable, LocalLLMClient
@@ -246,9 +246,19 @@ def create_app(
     )
     app.state.audit_sink = audit_sink
 
-    # Initialize Document Indexer if roots configured or explicitly provided
+    # Initialize Document Indexer (FTS5 default or opt-in hybrid sqlite-vec + ONNX RAG)
     if document_indexer is not None:
         app.state.document_indexer = document_indexer
+    elif settings.rag_backend == "hybrid" and settings.rag_embedding_model_dir and settings.rag_hybrid_index_db_path:
+        try:
+            from app.documents.hybrid import HybridDocumentStore, LocalOnnxEmbedder
+
+            embedder = LocalOnnxEmbedder(settings.rag_embedding_model_dir)
+            store = HybridDocumentStore(settings.rag_hybrid_index_db_path, embedder=embedder)
+            app.state.document_indexer = store
+        except Exception:
+            logger.warning("hybrid_document_store_init_failed", exc_info=True)
+            app.state.document_indexer = None
     elif settings.document_roots:
         try:
             indexer = DocumentIndexer(
@@ -271,9 +281,14 @@ def create_app(
     elif settings.database_url:
         try:
             engine = create_read_only_engine(settings.database_url)
+            selected_catalog = (
+                ENTERPRISE_QUERY_CATALOG
+                if settings.db_catalog == "enterprise"
+                else SAMPLE_QUERY_CATALOG
+            )
             app.state.database_service = DatabaseQueryService(
                 engine=engine,
-                catalog=SAMPLE_QUERY_CATALOG,
+                catalog=selected_catalog,
                 audit_sink=audit_sink,
                 max_result_rows=settings.database_max_result_rows,
                 timeout_seconds=settings.database_query_timeout_seconds,
@@ -708,7 +723,7 @@ def create_app(
         request: Request,
         identity: Identity = Depends(require_permission("admin:diagnostics")),
     ) -> dict[str, Any]:
-        indexer: DocumentIndexer | None = app.state.document_indexer
+        indexer = app.state.document_indexer
         if indexer is None:
             return safe_error_response(
                 status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -716,6 +731,35 @@ def create_app(
                 "Document indexer is not configured.",
                 request.state.request_id,
             )
+        if hasattr(indexer, "index_corpus"):
+            if not settings.document_roots:
+                return safe_error_response(
+                    status.HTTP_400_BAD_REQUEST,
+                    "invalid_request",
+                    "No DOCUMENT_ROOTS configured for hybrid re-indexing.",
+                    request.state.request_id,
+                )
+            indexed = reused = skipped = 0
+            for root in settings.document_roots:
+                sub = await anyio.to_thread.run_sync(indexer.index_corpus, root, None, False)
+                indexed += sub["indexed_documents"]
+                reused += sub["reused_documents"]
+                skipped += sub["skipped_documents"]
+            audit_sink.record(
+                new_event(
+                    "documents_reindex",
+                    "allowed",
+                    request.state.request_id,
+                    identity.subject,
+                    f"indexed={indexed},reused={reused}",
+                )
+            )
+            return {
+                "indexed_documents": indexed,
+                "reused_documents": reused,
+                "skipped_documents": skipped,
+                "request_id": request.state.request_id,
+            }
         report = await anyio.to_thread.run_sync(indexer.reindex)
         audit_sink.record(
             new_event(
@@ -738,9 +782,9 @@ def create_app(
         identity: Identity = Depends(require_permission("admin:diagnostics")),
     ) -> dict[str, Any]:
         caches: dict[str, Any] = {}
-        doc_indexer: DocumentIndexer | None = getattr(app.state, "document_indexer", None)
-        if doc_indexer is not None and hasattr(doc_indexer, "_search_cache"):
-            sc = doc_indexer._search_cache
+        doc_indexer = getattr(app.state, "document_indexer", None)
+        sc = getattr(doc_indexer, "_search_cache", None) or getattr(doc_indexer, "_cache", None)
+        if sc is not None:
             caches["documents"] = {"hits": sc.hits, "misses": sc.misses, "size": len(sc)}
         db_svc: DatabaseQueryService | None = getattr(app.state, "database_service", None)
         if db_svc is not None and hasattr(db_svc, "_cache"):

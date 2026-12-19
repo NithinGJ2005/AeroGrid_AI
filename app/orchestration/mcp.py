@@ -145,7 +145,10 @@ class DocumentSearchMCPTool(BaseMCPTool):
             raise MCPValidationError(f"Invalid parameters for {self.name}") from error
 
         try:
-            results = self._indexer.search(validated.query, identity, limit=validated.limit)
+            if hasattr(self._indexer, "search_documents"):
+                results = self._indexer.search_documents(validated.query, identity, limit=validated.limit)
+            else:
+                results = self._indexer.search(validated.query, identity, limit=validated.limit)
         except Exception as error:
             self._audit_sink.record(
                 new_event("mcp_tool_execute", "failed", request_id, identity.subject, self.name)

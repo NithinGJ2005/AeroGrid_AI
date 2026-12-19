@@ -21,6 +21,7 @@ import fitz
 
 from app.auth.service import Identity
 from app.cache import BoundedTTLCache
+from app.documents.models import SearchResult, SourceCitation
 from app.documents.service import _build_fts_query
 
 BGE_QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
@@ -602,6 +603,23 @@ class HybridDocumentStore:
 
         self._cache.set(cache_key, hits)
         return list(hits)
+
+    def search_documents(
+        self,
+        query: str,
+        identity: Identity,
+        limit: int = 5,
+    ) -> list[SearchResult]:
+        """Adapter returning standard SearchResult items for DocumentSearchMCPTool."""
+        hits = self.search(query, identity, top_k=limit, mode="hybrid")
+        return [
+            SearchResult(
+                content=h.content,
+                citation=SourceCitation(document_id=h.doc_id, filename=h.rel_path, page=h.page_number),
+                score=h.rrf_score,
+            )
+            for h in hits
+        ]
 
     def close(self) -> None:
         conn: sqlite3.Connection | None = getattr(self._local, "ro_conn", None)
