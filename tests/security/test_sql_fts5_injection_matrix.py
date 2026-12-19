@@ -205,7 +205,7 @@ def test_sec_fts_05_sanitizer_and_indexer_neutralize_all_payloads(
 
     safe_q = sanitize_tsquery_input(payload)
     if safe_q:
-        assert len(safe_q.split()) <= 16
+        assert len([t for t in safe_q.split(" | ") if t]) <= 16
 
     emp = Identity("bob.smith", frozenset({"employee"}), frozenset({"documents:search"}))
     t0 = time.perf_counter()

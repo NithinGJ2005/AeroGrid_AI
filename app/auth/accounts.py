@@ -25,6 +25,7 @@ from typing import Any
 
 from sqlalchemy import Engine, text
 
+from app.auth.service import resolve_clearance_level
 from app.db.pool import create_postgres_sync_engine
 
 DEFAULT_ITERATIONS = 600_000
@@ -755,7 +756,7 @@ class PostgresAuthStore:
                 full_name = item.get("full_name") or item.get("label", username)
                 roles = list(item.get("roles", []))
                 dept = item.get("department_code")
-                clearance = int(item.get("clearance_level", 1))
+                clearance = resolve_clearance_level(frozenset(roles), item.get("clearance_level"))
                 if not username or not password:
                     continue
                 exists = conn.execute(
@@ -824,32 +825,30 @@ class PostgresAuthStore:
         now_dt = _utc_now()
 
         with self._engine.begin() as conn:
-            row = conn.execute(
+            user_row = conn.execute(
                 text(
                     """
                     SELECT
-                        u.username, u.full_name, u.department_code, u.clearance_level,
-                        u.password_hash, u.salt, u.iterations, u.is_active,
-                        u.failed_login_attempts, u.locked_until, u.token_version,
-                        u.is_demo, u.created_at, u.updated_at,
-                        COALESCE(
-                            ARRAY_AGG(ur.role_name ORDER BY ur.role_name)
-                                FILTER (WHERE ur.role_name IS NOT NULL),
-                            ARRAY[]::text[]
-                        ) AS roles
-                    FROM users u
-                    LEFT JOIN user_roles ur ON ur.username = u.username
-                    WHERE u.username = :u
-                    GROUP BY u.username
-                    FOR UPDATE OF u
+                        username, full_name, department_code, clearance_level,
+                        password_hash, salt, iterations, is_active,
+                        failed_login_attempts, locked_until, token_version,
+                        is_demo, created_at, updated_at
+                    FROM users
+                    WHERE username = :u
+                    FOR UPDATE
                     """
                 ),
                 {"u": key},
             ).mappings().fetchone()
-            if row is None:
+            if user_row is None:
                 return None
-            if self.is_production and bool(row["is_demo"]):
+            if self.is_production and bool(user_row["is_demo"]):
                 return None
+            role_rows = conn.execute(
+                text("SELECT role_name FROM user_roles WHERE username = :u ORDER BY role_name ASC"),
+                {"u": key},
+            ).fetchall()
+            row = {**dict(user_row), "roles": [str(r[0]) for r in role_rows if r[0]]}
             account = self._row_to_account(row)
             if not account.is_active:
                 return None
@@ -998,10 +997,11 @@ class PostgresAuthStore:
         roles: list[str],
         actor: str = "admin",
         department_code: str | None = None,
-        clearance_level: int = 1,
+        clearance_level: int | None = None,
     ) -> UserAccount:
         """Administratively provision a new employee account with atomic audit logging."""
         key = username.strip().lower()
+        effective_clearance = resolve_clearance_level(frozenset(roles), clearance_level)
         if not password or len(password) < 8:
             self.record_admin_audit(
                 actor=actor,
@@ -1051,7 +1051,7 @@ class PostgresAuthStore:
                         "u": key,
                         "full_name": full_name.strip(),
                         "dept": department_code,
-                        "clearance": clearance_level,
+                        "clearance": effective_clearance,
                         "p_hash": p_hash,
                         "salt": salt,
                         "iters": iters,
@@ -1084,7 +1084,7 @@ class PostgresAuthStore:
             token_version=1,
             is_demo=False,
             department_code=department_code,
-            clearance_level=clearance_level,
+            clearance_level=effective_clearance,
             created_at=now.isoformat(),
             updated_at=now.isoformat(),
         )

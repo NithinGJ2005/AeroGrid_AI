@@ -26,6 +26,8 @@ def make_test_settings(**overrides) -> Settings:
         "auth_mode": "local",
         "session_expiry_minutes": 60,
         "document_roots": [Path("./sample_docs")],
+        "rag_backend": "fts",
+        "db_catalog": "sample",
         "password_hash_iterations": 100_000,  # Fast iterations for test speed
         "allowed_origins": ["http://127.0.0.1:8000", "http://localhost:8000"],
         "role_permission_map": {
@@ -125,6 +127,7 @@ def test_browser_login_cookie_only_no_bearer_token(pg_url: str, pg_clean):
     """Verify browser logins receive NO bearer token in JSON, but receive session and CSRF cookies."""
     cfg = make_test_settings(database_url=pg_url)
     app = create_app(cfg)
+    app.state.account_store.seed_default_accounts()
     client = TestClient(app)
 
     res = client.post(
@@ -152,6 +155,7 @@ def test_api_client_token_endpoint_returns_bearer_token(pg_url: str, pg_clean):
     """Verify programmatic API client endpoint returns a bearer token for non-browser automation."""
     cfg = make_test_settings(database_url=pg_url)
     app = create_app(cfg)
+    app.state.account_store.seed_default_accounts()
     client = TestClient(app)
 
     res = client.post(
@@ -178,6 +182,7 @@ def test_csrf_cookie_mutations_protection(pg_url: str, pg_clean):
     """Verify all CSRF edge cases for cookie-authenticated mutating requests."""
     cfg = make_test_settings(database_url=pg_url)
     app = create_app(cfg)
+    app.state.account_store.seed_default_accounts()
     client = TestClient(app)
 
     # Browser login establishes session and CSRF cookies
@@ -240,6 +245,7 @@ def test_csrf_bearer_token_api_bypasses_cookie_csrf(pg_url: str, pg_clean):
     """Verify programmatic API calls using Authorization: Bearer bypass ambient cookie CSRF checks."""
     cfg = make_test_settings(database_url=pg_url)
     app = create_app(cfg)
+    app.state.account_store.seed_default_accounts()
     client = TestClient(app)
 
     token_res = client.post(
@@ -292,6 +298,7 @@ def test_admin_password_reset_and_session_invalidation(pg_url: str, pg_clean):
     """Verify admin password reset revokes all existing sessions for the target user."""
     cfg = make_test_settings(database_url=pg_url)
     app = create_app(cfg)
+    app.state.account_store.seed_default_accounts()
     client = TestClient(app)
 
     # Bob logs in and gets an active token
@@ -355,6 +362,7 @@ def test_fine_grained_administrative_permissions(pg_url: str, pg_clean):
     """Verify distinct separation of users:read, users:write, audit:read, and admin:diagnostics."""
     cfg = make_test_settings(database_url=pg_url)
     app = create_app(cfg)
+    app.state.account_store.seed_default_accounts()
     client = TestClient(app)
 
     # 1. Admin provisions specific roles
@@ -407,6 +415,7 @@ def test_self_assignment_and_privilege_escalation_defenses(pg_url: str, pg_clean
     """Verify users cannot self-escalate roles or grant admin roles beyond their authority."""
     cfg = make_test_settings(database_url=pg_url)
     app = create_app(cfg)
+    app.state.account_store.seed_default_accounts()
     client = TestClient(app)
 
     admin_login = client.post(
@@ -460,6 +469,7 @@ def test_direct_mcp_call_authorization_and_isolation(pg_url: str, pg_clean):
     """Verify direct MCP tool executions enforce authorization boundaries independently."""
     cfg = make_test_settings(database_url=pg_url)
     app = create_app(cfg)
+    app.state.account_store.seed_default_accounts()
     client = TestClient(app)
 
     # Engineer
@@ -509,6 +519,7 @@ def test_role_changes_immediately_invalidate_permissions(pg_url: str, pg_clean):
     """Verify modifying a user's roles immediately updates authorization without token reissue or restart."""
     cfg = make_test_settings(database_url=pg_url)
     app = create_app(cfg)
+    app.state.account_store.seed_default_accounts()
     client = TestClient(app)
 
     # Admin logs in
@@ -564,41 +575,39 @@ def test_document_cache_invalidation_on_acl_change(tmp_path: Path, pg_url: str, 
     """Verify document chunk cache is invalidated when adjacent ACL changes."""
     from app.documents.service import DocumentIndexer
     from app.auth.service import Identity
+    from conftest import DeterministicHashEmbedder
 
     doc_path = tmp_path / "benefits_guide.txt"
     doc_path.write_text("Confidential Executive Healthcare and 401(k) Match policy.", encoding="utf-8")
     acl_path = tmp_path / "benefits_guide.txt.acl.json"
     acl_path.write_text(json.dumps({"allowed_roles": ["hr"]}), encoding="utf-8")
 
-    indexer = DocumentIndexer([tmp_path], chunk_size=200, chunk_overlap=20)
+    indexer = DocumentIndexer(
+        [tmp_path], chunk_size=200, chunk_overlap=20, engine=pg_clean, embedder=DeterministicHashEmbedder()
+    )
     rep1 = indexer.reindex()
     assert rep1.indexed_documents == 1
     assert rep1.reused_documents == 0
 
-    # Second index with identical content and ACL -> chunks reused from cache
     rep2 = indexer.reindex()
     assert rep2.indexed_documents == 0
     assert rep2.reused_documents == 1
 
-    # HR identity can search and find chunks
     hr_identity = Identity("david.miller", frozenset(["hr"]), frozenset(["documents:search"]))
-    results = indexer.search("Healthcare", hr_identity)
+    results = indexer.search_documents("Healthcare", hr_identity)
     assert len(results) == 1
     assert results[0].citation.filename == "benefits_guide.txt"
 
-    # Now change the ACL to admin only: cache MUST be invalidated even though file content is unchanged
     acl_path.write_text(json.dumps({"allowed_roles": ["admin"]}), encoding="utf-8")
     rep3 = indexer.reindex()
-    assert rep3.indexed_documents == 1  # Re-indexed because content_hash (content + acl) changed!
+    assert rep3.indexed_documents == 1
     assert rep3.reused_documents == 0
 
-    # HR identity now gets 0 chunks (immediate retrieval denial)
-    results_hr = indexer.search("Healthcare", hr_identity)
+    results_hr = indexer.search_documents("Healthcare", hr_identity)
     assert len(results_hr) == 0
 
-    # Admin identity gets the chunk
     admin_identity = Identity("admin.system", frozenset(["admin"]), frozenset(["documents:search"]))
-    results_admin = indexer.search("Healthcare", admin_identity)
+    results_admin = indexer.search_documents("Healthcare", admin_identity)
     assert len(results_admin) == 1
 
 

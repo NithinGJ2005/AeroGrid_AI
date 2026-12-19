@@ -21,7 +21,7 @@ import fitz
 from sqlalchemy import Engine, text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from app.auth.service import DEFAULT_ROLE_CLEARANCE, Identity
+from app.auth.service import DEFAULT_ROLE_CLEARANCE, Identity, resolve_clearance_level
 from app.cache import BoundedTTLCache
 from app.db.pool import create_postgres_async_engine, create_postgres_sync_engine
 from app.documents.models import SearchResult, SourceCitation
@@ -69,11 +69,11 @@ def format_pgvector(vector: Sequence[float] | bytes) -> str:
 
 
 def sanitize_tsquery_input(query: str, max_tokens: int = 16) -> str:
-    """Normalize raw user text for PostgreSQL websearch_to_tsquery without control chars or unbounded tokens."""
+    """Build a bounded, operator-injection-proof PostgreSQL OR tsquery string."""
     if not query:
         return ""
     cleaned = query.replace("\x00", " ").strip()
-    tokens = re.findall(r"[\w-]{1,64}", cleaned, flags=re.UNICODE)
+    tokens = re.findall(r"[A-Za-z0-9]{2,64}", cleaned)
     if not tokens:
         return ""
     deduped: list[str] = []
@@ -83,10 +83,10 @@ def sanitize_tsquery_input(query: str, max_tokens: int = 16) -> str:
         if low in seen:
             continue
         seen.add(low)
-        deduped.append(tok)
+        deduped.append(low)
         if len(deduped) >= max_tokens:
             break
-    return " ".join(deduped)
+    return " | ".join(deduped)
 
 
 class LocalOnnxEmbedder:
@@ -290,76 +290,57 @@ def resolve_acl_roles(path: Path, root: Path) -> frozenset[str]:
     return meta.allowed_roles if meta is not None else frozenset()
 
 
-_HYBRID_SQL = text(
+_FTS_CANDIDATES_SQL = text(
     """
-    WITH fts_candidates AS (
-        SELECT
-            dc.chunk_id,
-            ROW_NUMBER() OVER (
-                ORDER BY ts_rank_cd(dc.search_vector, websearch_to_tsquery('english', :query_text)) DESC,
-                         dc.chunk_id ASC
-            ) AS rank_fts
-        FROM document_chunks dc
-        JOIN documents d ON d.doc_id = dc.doc_id
-        WHERE :use_fts = TRUE
-          AND :query_text <> ''
-          AND dc.search_vector @@ websearch_to_tsquery('english', :query_text)
-          AND d.min_clearance_level <= :clearance_level
-          AND (
-              d.department_code IS NULL
-              OR d.department_code = :department_code
-              OR :is_admin = TRUE
-          )
-          AND EXISTS (
-              SELECT 1 FROM document_acls a
-              WHERE a.doc_id = d.doc_id AND a.role_name = ANY(CAST(:roles AS text[]))
-          )
-        ORDER BY ts_rank_cd(dc.search_vector, websearch_to_tsquery('english', :query_text)) DESC,
-                 dc.chunk_id ASC
-        LIMIT :cand_k
-    ),
-    vec_candidates AS (
-        SELECT
-            dc.chunk_id,
-            ROW_NUMBER() OVER (
-                ORDER BY dc.embedding <=> CAST(:query_vec AS vector) ASC,
-                         dc.chunk_id ASC
-            ) AS rank_vec
-        FROM document_chunks dc
-        JOIN documents d ON d.doc_id = dc.doc_id
-        WHERE :use_vec = TRUE
-          AND :query_vec IS NOT NULL
-          AND d.min_clearance_level <= :clearance_level
-          AND (
-              d.department_code IS NULL
-              OR d.department_code = :department_code
-              OR :is_admin = TRUE
-          )
-          AND EXISTS (
-              SELECT 1 FROM document_acls a
-              WHERE a.doc_id = d.doc_id AND a.role_name = ANY(CAST(:roles AS text[]))
-          )
-        ORDER BY dc.embedding <=> CAST(:query_vec AS vector) ASC,
-                 dc.chunk_id ASC
-        LIMIT :cand_k
-    ),
-    fused AS (
-        SELECT
-            COALESCE(f.chunk_id, v.chunk_id) AS chunk_id,
-            COALESCE(:w_fts / (CAST(:rrf_k AS double precision) + f.rank_fts), 0.0) +
-            COALESCE(:w_vec / (CAST(:rrf_k AS double precision) + v.rank_vec), 0.0) AS rrf_score
-        FROM fts_candidates f
-        FULL OUTER JOIN vec_candidates v ON f.chunk_id = v.chunk_id
-        ORDER BY rrf_score DESC, chunk_id ASC
-        LIMIT :fetch_k
-    )
+    SELECT dc.chunk_id
+    FROM document_chunks dc
+    JOIN documents d ON d.doc_id = dc.doc_id
+    WHERE dc.search_vector @@ to_tsquery('english', :query_text)
+      AND d.min_clearance_level <= :clearance_level
+      AND (
+          d.department_code IS NULL
+          OR d.department_code = :department_code
+          OR :is_admin = TRUE
+      )
+      AND EXISTS (
+          SELECT 1 FROM document_acls a
+          WHERE a.doc_id = d.doc_id AND a.role_name = ANY(CAST(:roles AS text[]))
+      )
+    ORDER BY ts_rank_cd(dc.search_vector, to_tsquery('english', :query_text)) DESC,
+             dc.chunk_id ASC
+    LIMIT :cand_k
+    """
+)
+
+_VEC_CANDIDATES_SQL = text(
+    """
+    SELECT dc.chunk_id
+    FROM document_chunks dc
+    JOIN documents d ON d.doc_id = dc.doc_id
+    WHERE d.min_clearance_level <= :clearance_level
+      AND (
+          d.department_code IS NULL
+          OR d.department_code = :department_code
+          OR :is_admin = TRUE
+      )
+      AND EXISTS (
+          SELECT 1 FROM document_acls a
+          WHERE a.doc_id = d.doc_id AND a.role_name = ANY(CAST(:roles AS text[]))
+      )
+    ORDER BY dc.embedding <=> CAST(:query_vec AS vector) ASC,
+             dc.chunk_id ASC
+    LIMIT :cand_k
+    """
+)
+
+_HYDRATE_CHUNKS_SQL = text(
+    """
     SELECT
         dc.chunk_id, dc.doc_id, d.rel_path, d.title,
-        dc.section_path, dc.page_number, dc.content, fused.rrf_score
-    FROM fused
-    JOIN document_chunks dc ON dc.chunk_id = fused.chunk_id
+        dc.section_path, dc.page_number, dc.content
+    FROM document_chunks dc
     JOIN documents d ON d.doc_id = dc.doc_id
-    ORDER BY fused.rrf_score DESC, dc.chunk_id ASC
+    WHERE dc.chunk_id = ANY(CAST(:chunk_ids AS bigint[]))
     """
 )
 
@@ -602,7 +583,7 @@ class HybridDocumentStore:
         bounded_k = max(1, min(top_k, 50))
         query_text = sanitize_tsquery_input(query)
         dept = identity.department or ""
-        clearance = int(getattr(identity, "clearance_level", 1))
+        clearance = resolve_clearance_level(frozenset(roles), getattr(identity, "clearance_level", None))
         is_admin = "admin" in roles
         cache_key = (self._generation, mode, query_text.lower(), roles, dept, clearance, bounded_k)
 
@@ -675,7 +656,7 @@ class HybridDocumentStore:
         bounded_k = max(1, min(top_k, 50))
         norm_q = sanitize_tsquery_input(query).lower()
         dept = identity.department or ""
-        clearance = int(getattr(identity, "clearance_level", 1))
+        clearance = resolve_clearance_level(frozenset(roles), getattr(identity, "clearance_level", None))
         cache_key = (self._generation, mode, norm_q, roles, dept, clearance, bounded_k)
         cached = self._cache.get(cache_key)
         if cached is not None:
@@ -686,8 +667,53 @@ class HybridDocumentStore:
             return []
         _, params = built
         with self._engine.connect() as conn:
-            rows = conn.execute(_HYBRID_SQL, params).mappings().fetchall()
-        hits = self._diversify_rows(rows, bounded_k, max_chunks_per_doc)
+            fts_ids: list[int] = []
+            if params["use_fts"] and params["query_text"]:
+                fts_ids = [
+                    int(r[0])
+                    for r in conn.execute(
+                        _FTS_CANDIDATES_SQL,
+                        {
+                            "query_text": params["query_text"],
+                            "roles": params["roles"],
+                            "department_code": params["department_code"],
+                            "clearance_level": params["clearance_level"],
+                            "is_admin": params["is_admin"],
+                            "cand_k": params["cand_k"],
+                        },
+                    ).fetchall()
+                ]
+            vec_ids: list[int] = []
+            if params["use_vec"] and params["query_vec"] is not None:
+                vec_ids = [
+                    int(r[0])
+                    for r in conn.execute(
+                        _VEC_CANDIDATES_SQL,
+                        {
+                            "query_vec": params["query_vec"],
+                            "roles": params["roles"],
+                            "department_code": params["department_code"],
+                            "clearance_level": params["clearance_level"],
+                            "is_admin": params["is_admin"],
+                            "cand_k": params["cand_k"],
+                        },
+                    ).fetchall()
+                ]
+            fused = reciprocal_rank_fusion(fts_ids, vec_ids, k=60)
+            if not fused:
+                return []
+            fetch_ids = [cid for cid, _ in fused[: params["fetch_k"]]]
+            score_map = dict(fused[: params["fetch_k"]])
+            raw_rows = conn.execute(
+                _HYDRATE_CHUNKS_SQL, {"chunk_ids": fetch_ids}
+            ).mappings().fetchall()
+        row_by_id = {int(r["chunk_id"]): r for r in raw_rows}
+        ordered_rows = [
+            {**dict(row_by_id[cid]), "rrf_score": score_map[cid]}
+            for cid in fetch_ids
+            if cid in row_by_id
+        ]
+        hits = self._diversify_rows(ordered_rows, bounded_k, max_chunks_per_doc)
         self._cache.set(cache_key, hits)
         return list(hits)
 
@@ -715,7 +741,7 @@ class HybridDocumentStore:
         bounded_k = max(1, min(top_k, 50))
         norm_q = sanitize_tsquery_input(query).lower()
         dept = identity.department or ""
-        clearance = int(getattr(identity, "clearance_level", 1))
+        clearance = resolve_clearance_level(frozenset(roles), getattr(identity, "clearance_level", None))
         cache_key = (self._generation, mode, norm_q, roles, dept, clearance, bounded_k)
         cached = self._cache.get(cache_key)
         if cached is not None:
@@ -726,9 +752,48 @@ class HybridDocumentStore:
             return []
         _, params = built
         async with self._async_engine.connect() as conn:
-            result = await conn.execute(_HYBRID_SQL, params)
-            rows = result.mappings().fetchall()
-        hits = self._diversify_rows(rows, bounded_k, max_chunks_per_doc)
+            fts_ids: list[int] = []
+            if params["use_fts"] and params["query_text"]:
+                fts_res = await conn.execute(
+                    _FTS_CANDIDATES_SQL,
+                    {
+                        "query_text": params["query_text"],
+                        "roles": params["roles"],
+                        "department_code": params["department_code"],
+                        "clearance_level": params["clearance_level"],
+                        "is_admin": params["is_admin"],
+                        "cand_k": params["cand_k"],
+                    },
+                )
+                fts_ids = [int(r[0]) for r in fts_res.fetchall()]
+            vec_ids: list[int] = []
+            if params["use_vec"] and params["query_vec"] is not None:
+                vec_res = await conn.execute(
+                    _VEC_CANDIDATES_SQL,
+                    {
+                        "query_vec": params["query_vec"],
+                        "roles": params["roles"],
+                        "department_code": params["department_code"],
+                        "clearance_level": params["clearance_level"],
+                        "is_admin": params["is_admin"],
+                        "cand_k": params["cand_k"],
+                    },
+                )
+                vec_ids = [int(r[0]) for r in vec_res.fetchall()]
+            fused = reciprocal_rank_fusion(fts_ids, vec_ids, k=60)
+            if not fused:
+                return []
+            fetch_ids = [cid for cid, _ in fused[: params["fetch_k"]]]
+            score_map = dict(fused[: params["fetch_k"]])
+            hyd_res = await conn.execute(_HYDRATE_CHUNKS_SQL, {"chunk_ids": fetch_ids})
+            raw_rows = hyd_res.mappings().fetchall()
+        row_by_id = {int(r["chunk_id"]): r for r in raw_rows}
+        ordered_rows = [
+            {**dict(row_by_id[cid]), "rrf_score": score_map[cid]}
+            for cid in fetch_ids
+            if cid in row_by_id
+        ]
+        hits = self._diversify_rows(ordered_rows, bounded_k, max_chunks_per_doc)
         self._cache.set(cache_key, hits)
         return list(hits)
 

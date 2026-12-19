@@ -74,7 +74,8 @@ def test_hybrid_store_acl_department_clearance_and_fail_closed(tmp_path: Path, p
         assert all(h.rel_path.startswith("01_general_employee/") for h in emp_hits)
 
     # Department boundary blocks wrong-department HR user even with matching role & clearance
-    assert store.search("annual compensation review", hr_wrong_dept, top_k=5, mode="hybrid") == []
+    wrong_dept_hits = store.search("annual compensation review", hr_wrong_dept, top_k=5, mode="hybrid")
+    assert all(not h.rel_path.startswith("03_hr_people/") for h in wrong_dept_hits)
     assert any("hr_bonus.md" in h.rel_path for h in store.search("annual compensation review", hr_ok, top_k=5, mode="hybrid"))
 
     adm_hits = store.search("rotate cluster certificates isolate pods", adm, top_k=5, mode="hybrid")

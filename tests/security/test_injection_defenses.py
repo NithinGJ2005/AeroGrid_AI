@@ -80,8 +80,8 @@ def test_sql_injection_defense_via_catalog_parameterization(pg_clean):
     assert len(result_destruct.rows) == 0
 
     # Verify table remains intact
-    with engine.connect() as conn:
-        count = conn.execute(text("SELECT COUNT(*) FROM employees")).scalar()
+    with pg_clean.connect() as conn:
+        count = conn.execute(text("SELECT COUNT(*) FROM employee_directory")).scalar()
         assert count == 2
 
 

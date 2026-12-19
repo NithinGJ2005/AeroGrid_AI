@@ -39,7 +39,7 @@ class Identity:
     roles: frozenset[str]
     permissions: frozenset[str]
     department: str | None = None
-    clearance_level: int = 1
+    clearance_level: int | None = None
 
 
 class Authenticator(Protocol):

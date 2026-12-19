@@ -29,6 +29,21 @@ from app.orchestration.mcp import DatabaseQueryMCPTool, DocumentSearchMCPTool, M
 from app.orchestration.service import IntranetAssistantService
 
 
+
+def _seed_sample_directory(engine):
+    from sqlalchemy import text
+    with engine.begin() as conn:
+        conn.execute(text(
+            "INSERT INTO employee_directory (employee_id, display_name, department) VALUES "
+            "('EMP-001', 'Alice Chen', 'Engineering'), "
+            "('EMP-002', 'Bob Smith', 'Engineering'), "
+            "('EMP-003', 'Carol Danvers', 'Product'), "
+            "('EMP-004', 'David Miller', 'Human Resources'), "
+            "('EMP-005', 'Emma Watson', 'Finance') "
+            "ON CONFLICT (employee_id) DO NOTHING"
+        ))
+
+
 def make_settings(**overrides) -> Settings:
     values = {
         "app_env": "test",
@@ -38,6 +53,8 @@ def make_settings(**overrides) -> Settings:
         "auth_mode": "local",
         "session_expiry_minutes": 60,
         "document_roots": [Path("./sample_docs")],
+        "rag_backend": "fts",
+        "db_catalog": "sample",
         "password_hash_iterations": 100_000,
         "allowed_origins": ["http://127.0.0.1:8000", "http://localhost:8000"],
         "role_permission_map": {
@@ -106,6 +123,8 @@ def test_development_mode_exposes_demo_config(pg_url: str, pg_clean):
     """Verify development mode cleanly exposes quick sign-in config when enabled."""
     dev_cfg = make_settings(database_url=pg_url)
     app = create_app(dev_cfg)
+    app.state.account_store.seed_default_accounts()
+    _seed_sample_directory(pg_clean)
     client = TestClient(app)
 
     res = client.get("/api/v1/auth/config")
@@ -126,6 +145,8 @@ def test_account_switching_invalidates_session_and_clears_access(pg_url: str, pg
     """Verify switching employee terminates prior session on backend, preventing reuse."""
     cfg = make_settings(database_url=pg_url)
     app = create_app(cfg)
+    app.state.account_store.seed_default_accounts()
+    _seed_sample_directory(pg_clean)
     client = TestClient(app)
 
     # 1. Alice logs in as browser client
@@ -176,6 +197,8 @@ def test_admin_least_privilege_denied_hr_and_engineering_records(pg_url: str, pg
     """Verify security admin cannot read HR records, engineering inventory, or department documents."""
     cfg = make_settings(database_url=pg_url)
     app = create_app(cfg)
+    app.state.account_store.seed_default_accounts()
+    _seed_sample_directory(pg_clean)
     client = TestClient(app)
 
     # Admin logs in
@@ -274,6 +297,8 @@ def test_department_directory_exact_filtering_and_provenance(pg_url: str, pg_cle
     """Verify 'Data Engineering' returns 0 rows without silent broadening, while 'Engineering' returns records."""
     cfg = make_settings(database_url=pg_url)
     app = create_app(cfg)
+    app.state.account_store.seed_default_accounts()
+    _seed_sample_directory(pg_clean)
     client = TestClient(app)
 
     # Bob (employee role) logs in
@@ -340,6 +365,8 @@ def test_chat_response_includes_accurate_tool_trace(pg_url: str, pg_clean):
             )
 
     app = create_app(cfg)
+    app.state.account_store.seed_default_accounts()
+    _seed_sample_directory(pg_clean)
     app.state.assistant_service = IntranetAssistantService(
         cfg, ScriptedCatalogLLM(), app.state.tool_registry, app.state.audit_sink
     )

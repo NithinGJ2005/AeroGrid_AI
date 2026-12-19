@@ -183,7 +183,7 @@ print(f"Provisioned temporary staging user: {username} with role: {role}")
 
     with tempfile.TemporaryDirectory() as td:
         db_url = pg_url
-        consumer_code = consumer_template.replace("DB_URL", repr(db_path))
+        consumer_code = consumer_template.replace("DB_URL", repr(pg_url))
 
         # 1. Reject 'admin' in ordinary flow
         p1 = subprocess.Popen(
@@ -200,7 +200,7 @@ print(f"Provisioned temporary staging user: {username} with role: {role}")
         # Verify rogue_admin was not created but was recorded as denied in audit log
         store = PostgresAuthStore(engine=pg_clean, is_production=True, iterations=1000)
         assert store.get_user("rogue_admin") is None
-        audit_events = store.list_audit_logs()
+        audit_events = store.list_admin_audit_events()
         assert any(e["target"] == "rogue_admin" and e["outcome"] == "denied" for e in audit_events)
 
         # 2. Reject unsupported roles
@@ -216,7 +216,7 @@ print(f"Provisioned temporary staging user: {username} with role: {role}")
             assert p2.returncode != 0
             assert f"Unsupported role \"{bad_role}\"" in err
 
-            audit_events = store.list_audit_logs()
+            audit_events = store.list_admin_audit_events()
             assert any(e["target"] == f"test_{bad_role}" and e["outcome"] == "denied" for e in audit_events)
 
 
@@ -288,7 +288,7 @@ except Exception as e:
 
     with tempfile.TemporaryDirectory() as td:
         db_url = pg_url
-        consumer_code = privileged_consumer.replace("DB_URL", repr(db_path))
+        consumer_code = privileged_consumer.replace("DB_URL", repr(pg_url))
 
         # 1. Successful provisioning with valid ticket, approval reference, independent approver, and verified host operator
         p1 = subprocess.Popen(
@@ -312,7 +312,7 @@ except Exception as e:
         assert admin_account.username == "stage_adm"
 
         # Verify audit trail contains composite operator, independent approver, ticket, and approval attribution with allowed outcome
-        audit_events = store.list_audit_logs()
+        audit_events = store.list_admin_audit_events()
         allowed_admin_event = next(e for e in audit_events if e["target"] == "stage_adm" and e["outcome"] == "allowed")
         assert "host_operator:sec_ops_alice" in allowed_admin_event["actor"]
         assert "approver:cab_chair_morris" in allowed_admin_event["actor"]
@@ -336,7 +336,7 @@ except Exception as e:
         out, err = p2.communicate()
         assert p2.returncode != 0
         assert "Ticket must match organizational format" in err or "Invalid ticket format" in err or "Missing or invalid organizational change authorization ticket" in err
-        events = store.list_audit_logs()
+        events = store.list_admin_audit_events()
         assert any(e["target"] == "stage_adm2" and e["outcome"] == "denied" for e in events)
 
         # 3. Rejection of unapproved ticket (format valid, but approval missing or empty)
@@ -350,7 +350,7 @@ except Exception as e:
         out, err = p2.communicate()
         assert p2.returncode != 0
         assert "verified ticket approval" in err or "Missing approval evidence" in err
-        events = store.list_audit_logs()
+        events = store.list_admin_audit_events()
         assert any(e["target"] == "stage_adm3" and e["outcome"] == "denied" for e in events)
 
         # 4. Rejection of missing / untrusted operator identity
@@ -364,7 +364,7 @@ except Exception as e:
         out, err = p2.communicate()
         assert p2.returncode != 0
         assert "Missing host operator identity" in err or "Missing or unauthorized host operator identity" in err
-        events = store.list_audit_logs()
+        events = store.list_admin_audit_events()
         assert any(e["target"] == "stage_adm4" and e["outcome"] == "denied" for e in events)
 
 
@@ -393,7 +393,7 @@ def test_privileged_admin_provisioning_approved_itsm_scenario(pg_clean):
         assert account.username == "stage_adm_itsm"
         assert account.roles == ["admin"]
 
-        audit_events = store.list_audit_logs()
+        audit_events = store.list_admin_audit_events()
         allowed_events = [e for e in audit_events if e["target"] == "stage_adm_itsm" and e["outcome"] == "allowed"]
         assert len(allowed_events) >= 1
         priv_event = next(e for e in allowed_events if e["action"] == "privileged_admin_provision")
@@ -430,7 +430,7 @@ def test_privileged_admin_provisioning_rejected_and_cancelled_itsm_scenarios(pg_
                 itsm_client=mock_rejected,
             )
         assert store.get_user("rejected_admin") is None
-        events = store.list_audit_logs()
+        events = store.list_admin_audit_events()
         rej_event = next(e for e in events if e["target"] == "rejected_admin")
         assert rej_event["outcome"] == "denied"
         assert "rejected in ITSM" in rej_event["details"]["error"]
@@ -451,7 +451,7 @@ def test_privileged_admin_provisioning_rejected_and_cancelled_itsm_scenarios(pg_
                 itsm_client=mock_cancelled,
             )
         assert store.get_user("cancelled_admin") is None
-        events = store.list_audit_logs()
+        events = store.list_admin_audit_events()
         canc_event = next(e for e in events if e["target"] == "cancelled_admin")
         assert canc_event["outcome"] == "denied"
 
@@ -472,7 +472,7 @@ def test_privileged_admin_provisioning_nonexistent_itsm_ticket_scenario(pg_clean
                 itsm_client=mock_nonexistent,
             )
         assert store.get_user("ghost_admin") is None
-        events = store.list_audit_logs()
+        events = store.list_admin_audit_events()
         ghost_event = next(e for e in events if e["target"] == "ghost_admin")
         assert ghost_event["outcome"] == "denied"
         assert "does not exist in ITSM" in ghost_event["details"]["error"]
@@ -493,7 +493,7 @@ def test_privileged_admin_provisioning_missing_ticket_scenario(pg_clean):
                 manual_attestation=True,
             )
         assert store.get_user("missing_ticket_admin") is None
-        events = store.list_audit_logs()
+        events = store.list_admin_audit_events()
         miss_event = next(e for e in events if e["target"] == "missing_ticket_admin")
         assert miss_event["outcome"] == "denied"
         assert "Missing change ticket" in miss_event["details"]["error"]
@@ -528,7 +528,7 @@ def test_privileged_admin_provisioning_arbitrary_approval_reference_strictly_rej
                     manual_attestation=True,
                 )
             assert store.get_user(target_user) is None
-            events = store.list_audit_logs()
+            events = store.list_admin_audit_events()
             bad_event = next(e for e in events if e["target"] == target_user and e["outcome"] == "denied")
             assert "Inadequate approval evidence" in bad_event["details"]["error"]
 
@@ -548,7 +548,7 @@ def test_privileged_admin_provisioning_arbitrary_approval_reference_strictly_rej
                 itsm_client=mock_itsm,
             )
         assert store.get_user("mismatched_admin") is None
-        events = store.list_audit_logs()
+        events = store.list_admin_audit_events()
         mismatch_event = next(e for e in events if e["target"] == "mismatched_admin" and e["outcome"] == "denied")
         assert "does not match ITSM record approval ID" in mismatch_event["details"]["error"]
 
@@ -570,7 +570,7 @@ def test_privileged_admin_provisioning_manual_operator_attestation_enforced(pg_c
                 manual_attestation=False,
             )
         assert store.get_user("unattested_admin") is None
-        events = store.list_audit_logs()
+        events = store.list_admin_audit_events()
         unattested_event = next(e for e in events if e["target"] == "unattested_admin")
         assert unattested_event["outcome"] == "denied"
         assert "Manual approval verification required" in unattested_event["details"]["error"]
@@ -610,7 +610,7 @@ def test_privileged_admin_provisioning_target_system_mismatch_rejected(pg_clean)
                 itsm_client=mock_wrong_system,
             )
         assert store.get_user("wrong_sys_admin") is None
-        events = store.list_audit_logs()
+        events = store.list_admin_audit_events()
         wrong_sys_event = next(e for e in events if e["target"] == "wrong_sys_admin")
         assert wrong_sys_event["outcome"] == "denied"
         assert "does not match 'intranet-assistant'" in wrong_sys_event["details"]["error"]
@@ -646,7 +646,7 @@ def test_audit_records_capture_all_fields_and_integrity_boundary(pg_clean):
         except ValueError:
             pass
 
-        events = store.list_audit_logs()
+        events = store.list_admin_audit_events()
         assert len(events) >= 2
 
         for ev in events:
@@ -778,7 +778,7 @@ def test_postgres_auth_store_create_user_audits_failures_and_admin_separation(pg
                 roles=["engineer"],
                 actor="host_operator:audited_operator|ticket:CHG-20261017-001",
             )
-        audit_events = store.list_audit_logs()
+        audit_events = store.list_admin_audit_events()
         short_pw_event = next(e for e in audit_events if e["target"] == "short_pw_user")
         assert short_pw_event["outcome"] == "denied"
         assert "at least 8 characters" in short_pw_event["details"]["error"]
@@ -793,7 +793,7 @@ def test_postgres_auth_store_create_user_audits_failures_and_admin_separation(pg
             actor="host_operator:audited_operator|ticket:CHG-20261017-001",
         )
         assert user.username == "valid_user"
-        audit_events = store.list_audit_logs()
+        audit_events = store.list_admin_audit_events()
         allowed_event = next(e for e in audit_events if e["target"] == "valid_user" and e["outcome"] == "allowed")
         assert "host_operator:audited_operator" in allowed_event["actor"]
 
@@ -806,7 +806,7 @@ def test_postgres_auth_store_create_user_audits_failures_and_admin_separation(pg
                 roles=["engineer"],
                 actor="host_operator:audited_operator|ticket:CHG-20261017-001",
             )
-        audit_events = store.list_audit_logs()
+        audit_events = store.list_admin_audit_events()
         duplicate_event = next(e for e in audit_events if e["target"] == "valid_user" and e["outcome"] == "denied")
         assert "already exists" in duplicate_event["details"]["error"]
 
@@ -850,7 +850,7 @@ def test_operator_identity_spoofing_via_arbitrary_sudo_user_fails_closed(pg_clea
                 )
 
         assert store.get_user("spoofed_admin") is None
-        events = store.list_audit_logs()
+        events = store.list_admin_audit_events()
         spoofed_event = next(e for e in events if e["target"] == "spoofed_admin")
         assert spoofed_event["outcome"] == "denied"
         assert "spoofing detected" in spoofed_event["details"]["error"]
@@ -877,7 +877,7 @@ def test_operator_unauthorized_group_fails_closed(pg_clean):
             )
 
         assert store.get_user("unauth_admin") is None
-        events = store.list_audit_logs()
+        events = store.list_admin_audit_events()
         unauth_event = next(e for e in events if e["target"] == "unauth_admin")
         assert unauth_event["outcome"] == "denied"
         assert "not authorized" in unauth_event["details"]["error"]
@@ -901,7 +901,7 @@ def test_operator_missing_or_root_or_nobody_fails_closed(pg_clean):
                     manual_attestation=True,
                 )
             assert store.get_user(target_user) is None
-            events = store.list_audit_logs()
+            events = store.list_admin_audit_events()
             disallowed_event = next(e for e in events if e["target"] == target_user)
             assert disallowed_event["outcome"] == "denied"
 
@@ -1014,7 +1014,7 @@ def test_two_person_rule_segregation_of_duties_enforced(pg_clean):
                 manual_attestation=True,
             )
         assert store.get_user("self_approved_adm") is None
-        events = store.list_audit_logs()
+        events = store.list_admin_audit_events()
         self_event = next(e for e in events if e["target"] == "self_approved_adm")
         assert self_event["outcome"] == "denied"
         assert "Segregation of duties violation" in self_event["details"]["error"]
@@ -1031,7 +1031,7 @@ def test_two_person_rule_segregation_of_duties_enforced(pg_clean):
                 manual_attestation=True,
             )
         assert store.get_user("no_approver_adm") is None
-        events = store.list_audit_logs()
+        events = store.list_admin_audit_events()
         no_appr_event = next(e for e in events if e["target"] == "no_approver_adm")
         assert no_appr_event["outcome"] == "denied"
         assert "Independent approval required" in no_appr_event["details"]["error"]
@@ -1048,7 +1048,7 @@ def test_two_person_rule_segregation_of_duties_enforced(pg_clean):
         )
         assert valid_account is not None
         assert valid_account.username == "two_person_adm"
-        events = store.list_audit_logs()
+        events = store.list_admin_audit_events()
         success_event = next(e for e in events if e["target"] == "two_person_adm" and e["outcome"] == "allowed")
         assert success_event["details"]["operator"] == "secops_operator"
         assert success_event["details"]["independent_approver"] == "cab_chair_morris"
@@ -1075,7 +1075,7 @@ def test_itsm_network_error_and_invalid_response_fails_closed(pg_clean):
                 itsm_client=mock_net_fail,
             )
         assert store.get_user("net_err_adm") is None
-        events = store.list_audit_logs()
+        events = store.list_admin_audit_events()
         net_event = next(e for e in events if e["target"] == "net_err_adm")
         assert net_event["outcome"] == "denied"
 
@@ -1175,7 +1175,7 @@ def test_account_identifiers_not_altered_to_encode_approval_evidence(pg_clean):
         assert "CAB-APP-" not in account.full_name
 
         # All approval evidence must be stored strictly as structured metadata in audit_logs
-        events = store.list_audit_logs()
+        events = store.list_admin_audit_events()
         admin_event = next(e for e in events if e["target"] == "clean_admin_user" and e["outcome"] == "allowed")
 
         details = admin_event["details"]
@@ -1225,7 +1225,7 @@ def test_unauthorized_approver_fails_closed(pg_clean):
             )
         assert isinstance(exc_info.value.__cause__, PermissionError)
         assert store.get_user("unauthorized_appr_adm") is None
-        events = store.list_audit_logs()
+        events = store.list_admin_audit_events()
         event = next(e for e in events if e["target"] == "unauthorized_appr_adm")
         assert event["outcome"] == "denied"
         assert "not authorized to approve privileged changes" in event["details"]["error"]
@@ -1383,7 +1383,7 @@ def test_structured_audit_metadata_links_all_five_required_fields(pg_clean):
         )
         assert air_gapped_user is not None
 
-        events = store.list_audit_logs()
+        events = store.list_admin_audit_events()
         air_event = next(e for e in events if e["target"] == "air_gapped_adm" and e["outcome"] == "allowed")
         details = air_event["details"]
 
@@ -1413,7 +1413,7 @@ def test_structured_audit_metadata_links_all_five_required_fields(pg_clean):
         )
         assert itsm_user is not None
 
-        events = store.list_audit_logs()
+        events = store.list_admin_audit_events()
         itsm_event = next(e for e in events if e["target"] == "itsm_verified_adm" and e["outcome"] == "allowed")
         details2 = itsm_event["details"]
 
@@ -1466,7 +1466,7 @@ def test_unauthorized_and_spoofed_approver_identities_fail_closed(pg_clean):
                     manual_attestation=True,
                 )
             assert store.get_user(target_user) is None
-            events = store.list_audit_logs()
+            events = store.list_admin_audit_events()
             denied_event = next(e for e in events if e["target"] == target_user and e["outcome"] == "denied")
             assert "not authorized to approve privileged changes" in denied_event["details"]["error"]
 

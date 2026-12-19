@@ -123,7 +123,9 @@ def test_engineer_hr_mutual_document_isolation(pg_clean):
     from conftest import DeterministicHashEmbedder
 
     sample_docs_path = Path("sample_docs")
-    indexer = DocumentIndexer([sample_docs_path], 800, 120, engine=pg_clean, embedder=DeterministicHashEmbedder())
+    indexer = DocumentIndexer(
+        [sample_docs_path], 800, 120, engine=pg_clean, embedder=DeterministicHashEmbedder(), mode="fts"
+    )
     indexer.reindex()
 
     engineer_identity = Identity(

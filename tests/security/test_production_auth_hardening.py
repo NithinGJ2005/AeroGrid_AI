@@ -28,6 +28,21 @@ from app.config import AuthMode, Environment, Settings
 from app.main import create_app
 
 
+
+def _seed_sample_directory(engine):
+    from sqlalchemy import text
+    with engine.begin() as conn:
+        conn.execute(text(
+            "INSERT INTO employee_directory (employee_id, display_name, department) VALUES "
+            "('EMP-001', 'Alice Chen', 'Engineering'), "
+            "('EMP-002', 'Bob Smith', 'Engineering'), "
+            "('EMP-003', 'Carol Danvers', 'Product'), "
+            "('EMP-004', 'David Miller', 'Human Resources'), "
+            "('EMP-005', 'Emma Watson', 'Finance') "
+            "ON CONFLICT (employee_id) DO NOTHING"
+        ))
+
+
 def make_test_settings(**overrides) -> Settings:
     values = {
         "app_env": "test",
@@ -37,6 +52,8 @@ def make_test_settings(**overrides) -> Settings:
         "auth_mode": "local",
         "session_expiry_minutes": 60,
         "document_roots": [Path("./sample_docs")],
+        "rag_backend": "fts",
+        "db_catalog": "sample",
         "role_permission_map": {
             "employee": ["chat:use", "documents:search", "database:read"],
             "engineer": ["chat:use", "documents:search", "database:read", "engineering:read"],
@@ -60,6 +77,8 @@ def test_employee_login_with_valid_credentials(pg_url: str, pg_clean):
     """Verify employee can log in with username and password, receiving token and cookie."""
     cfg = make_test_settings(database_url=pg_url)
     app = create_app(cfg)
+    app.state.account_store.seed_default_accounts()
+    _seed_sample_directory(pg_clean)
     client = TestClient(app)
 
     response = client.post(
@@ -79,6 +98,8 @@ def test_employee_login_with_invalid_credentials_rejected(pg_url: str, pg_clean)
     """Verify bad password returns 401 and does not issue a session."""
     cfg = make_test_settings(database_url=pg_url)
     app = create_app(cfg)
+    app.state.account_store.seed_default_accounts()
+    _seed_sample_directory(pg_clean)
     client = TestClient(app)
 
     response = client.post(
@@ -92,8 +113,10 @@ def test_employee_login_with_invalid_credentials_rejected(pg_url: str, pg_clean)
 def test_brute_force_lockout_after_five_failed_attempts(pg_url: str, pg_clean):
     """Verify account is temporarily locked out after 5 consecutive failed logins."""
     cfg = make_test_settings(database_url=pg_url)
-    account_store = AccountStore()
+    account_store = AccountStore(engine=pg_clean)
     app = create_app(cfg, account_store=account_store)
+    app.state.account_store.seed_default_accounts()
+    _seed_sample_directory(pg_clean)
     client = TestClient(app)
 
     # 5 failed login attempts
@@ -116,6 +139,8 @@ def test_cookie_session_authenticates_protected_endpoints(pg_url: str, pg_clean)
     """Verify session cookie allows seamless authentication without manual token entry."""
     cfg = make_test_settings(database_url=pg_url)
     app = create_app(cfg)
+    app.state.account_store.seed_default_accounts()
+    _seed_sample_directory(pg_clean)
     client = TestClient(app)
 
     # Log in
@@ -139,6 +164,8 @@ def test_logout_revokes_session(pg_url: str, pg_clean):
     """Verify logout invalidates the session token immediately."""
     cfg = make_test_settings(database_url=pg_url)
     app = create_app(cfg)
+    app.state.account_store.seed_default_accounts()
+    _seed_sample_directory(pg_clean)
     client = TestClient(app)
 
     # Log in
@@ -165,8 +192,10 @@ def test_logout_revokes_session(pg_url: str, pg_clean):
 def test_administrative_account_deactivation_immediate_effect(pg_url: str, pg_clean):
     """Verify deactivating an account terminates active sessions on next request."""
     cfg = make_test_settings(database_url=pg_url)
-    account_store = AccountStore()
+    account_store = AccountStore(engine=pg_clean)
     app = create_app(cfg, account_store=account_store)
+    app.state.account_store.seed_default_accounts()
+    _seed_sample_directory(pg_clean)
     client = TestClient(app)
 
     # Log in as Alice
@@ -191,8 +220,10 @@ def test_administrative_account_deactivation_immediate_effect(pg_url: str, pg_cl
 def test_administrative_role_update_immediate_effect(pg_url: str, pg_clean):
     """Verify changing roles immediately updates permissions on subsequent requests."""
     cfg = make_test_settings(database_url=pg_url)
-    account_store = AccountStore()
+    account_store = AccountStore(engine=pg_clean)
     app = create_app(cfg, account_store=account_store)
+    app.state.account_store.seed_default_accounts()
+    _seed_sample_directory(pg_clean)
     client = TestClient(app)
 
     # Bob starts with "employee"
@@ -220,6 +251,8 @@ def test_csrf_protection_on_cross_site_cookie_mutation(pg_url: str, pg_clean):
     """Verify mutating request using only session cookie with cross-site Sec-Fetch-Site is blocked."""
     cfg = make_test_settings(database_url=pg_url)
     app = create_app(cfg)
+    app.state.account_store.seed_default_accounts()
+    _seed_sample_directory(pg_clean)
     client = TestClient(app)
 
     login_res = client.post(
@@ -242,6 +275,8 @@ def test_departmental_database_query_boundaries(pg_url: str, pg_clean):
     """Verify departmental isolation on catalog queries (HR vs Engineer)."""
     cfg = make_test_settings(database_url=pg_url)
     app = create_app(cfg)
+    app.state.account_store.seed_default_accounts()
+    _seed_sample_directory(pg_clean)
     client = TestClient(app)
 
     # Engineer Token
@@ -295,6 +330,8 @@ def test_administrative_user_provisioning_access_control(pg_url: str, pg_clean):
     """Verify only admin identity can access user provisioning endpoints."""
     cfg = make_test_settings(database_url=pg_url)
     app = create_app(cfg)
+    app.state.account_store.seed_default_accounts()
+    _seed_sample_directory(pg_clean)
     client = TestClient(app)
 
     # Regular employee login
@@ -369,6 +406,8 @@ def test_production_mode_disables_dev_token_endpoint(pg_url: str, pg_clean):
         llm_allowed_hosts=["127.0.0.1"],
      database_url=pg_url)
     app = create_app(cfg)
+    app.state.account_store.seed_default_accounts()
+    _seed_sample_directory(pg_clean)
     client = TestClient(app)
 
     # Endpoint must return 404 (route does not exist in production)
@@ -378,8 +417,17 @@ def test_production_mode_disables_dev_token_endpoint(pg_url: str, pg_clean):
 
 def test_departmental_document_retrieval_isolation(pg_url: str, pg_clean):
     """Verify document search strictly enforces ACLs: engineers cannot see HR docs, HR cannot see Eng docs."""
+    from app.documents.service import DocumentIndexer
+    from conftest import DeterministicHashEmbedder
+
     cfg = make_test_settings(database_url=pg_url)
-    app = create_app(cfg)
+    indexer = DocumentIndexer(
+        [Path("./sample_docs")], 800, 120, engine=pg_clean, embedder=DeterministicHashEmbedder(), mode="fts"
+    )
+    indexer.reindex()
+    app = create_app(cfg, document_indexer=indexer)
+    app.state.account_store.seed_default_accounts()
+    _seed_sample_directory(pg_clean)
     client = TestClient(app)
 
     # Engineer login
@@ -447,8 +495,10 @@ def test_departmental_document_retrieval_isolation(pg_url: str, pg_clean):
 def test_immediate_account_deactivation_terminates_active_token(pg_url: str, pg_clean):
     """Verify that an active JWT token is immediately rejected if the user account is deactivated."""
     cfg = make_test_settings(database_url=pg_url)
-    account_store = AccountStore()
+    account_store = AccountStore(engine=pg_clean)
     app = create_app(cfg, account_store=account_store)
+    app.state.account_store.seed_default_accounts()
+    _seed_sample_directory(pg_clean)
     client = TestClient(app)
 
     login_res = client.post(
@@ -475,6 +525,8 @@ def test_revoked_session_and_unauthenticated_requests_blocked(pg_url: str, pg_cl
     """Verify unauthenticated requests and tokens revoked via logout are rejected with 401."""
     cfg = make_test_settings(database_url=pg_url)
     app = create_app(cfg)
+    app.state.account_store.seed_default_accounts()
+    _seed_sample_directory(pg_clean)
     client = TestClient(app)
 
     # 1. Unauthenticated requests

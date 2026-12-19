@@ -179,8 +179,8 @@ ENTERPRISE_QUERY_CATALOG: dict[str, QueryDefinition] = {
                    s.slo_target_pct, e.full_name AS oncall_name, s.runbook_doc_id
             FROM engineering_services s
             JOIN employees e ON e.sub = s.oncall_sub
-            WHERE (:tier IS NULL OR s.tier = :tier)
-              AND (:environment IS NULL OR s.environment = :environment)
+            WHERE (CAST(:tier AS text) IS NULL OR s.tier = CAST(:tier AS text))
+              AND (CAST(:environment AS text) IS NULL OR s.environment = CAST(:environment AS text))
             ORDER BY s.tier ASC, s.service_slug ASC
             LIMIT :limit
         """,
@@ -196,7 +196,7 @@ ENTERPRISE_QUERY_CATALOG: dict[str, QueryDefinition] = {
             FROM leave_balances lb
             JOIN employees e ON e.sub = lb.employee_sub
             WHERE lb.fiscal_year = :fiscal_year
-              AND (:department_code IS NULL OR e.department_code = :department_code)
+              AND (CAST(:department_code AS text) IS NULL OR e.department_code = CAST(:department_code AS text))
             GROUP BY e.department_code, lb.leave_type
             ORDER BY e.department_code ASC, lb.leave_type ASC
             LIMIT 40
@@ -212,7 +212,7 @@ ENTERPRISE_QUERY_CATALOG: dict[str, QueryDefinition] = {
             FROM budget_approvals b
             JOIN departments d ON d.code = b.department_code
             WHERE b.fiscal_quarter = :fiscal_quarter
-              AND (:status IS NULL OR b.status = :status)
+              AND (CAST(:status AS text) IS NULL OR b.status = CAST(:status AS text))
             ORDER BY b.amount_usd DESC
             LIMIT :limit
         """,

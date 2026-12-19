@@ -80,16 +80,20 @@ class PostgresAdmission:
 
     def _enqueue(self, ticket_id: str, deadline: float) -> None:
         now = time.time()
+        overloaded = False
         with self._engine.begin() as conn:
             self._lock_and_purge(conn, now)
             queued = int(conn.execute(text("SELECT COUNT(*) FROM llm_queue")).scalar_one())
             if queued >= self._max_queue_depth:
                 conn.execute(text("UPDATE llm_metrics SET rejected = rejected + 1 WHERE id = 1"))
-                raise InferenceOverloaded("Inference queue is full")
-            conn.execute(
-                text("INSERT INTO llm_queue (ticket_id, created_at, expires_at) VALUES (:id, :now, :exp)"),
-                {"id": ticket_id, "now": now, "exp": deadline},
-            )
+                overloaded = True
+            else:
+                conn.execute(
+                    text("INSERT INTO llm_queue (ticket_id, created_at, expires_at) VALUES (:id, :now, :exp)"),
+                    {"id": ticket_id, "now": now, "exp": deadline},
+                )
+        if overloaded:
+            raise InferenceOverloaded("Inference queue is full")
 
     def _try_promote(self, ticket_id: str, lease_id: str) -> bool:
         now = time.time()

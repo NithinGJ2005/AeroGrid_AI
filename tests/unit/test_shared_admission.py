@@ -33,7 +33,9 @@ def make_settings(**overrides) -> Settings:
     return Settings(_env_file=None, **values)
 
 
-def test_settings_allows_high_web_concurrency_with_shared_admission():
+def test_settings_allows_high_web_concurrency_with_shared_admission(monkeypatch):
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("TEST_DATABASE_URL", raising=False)
     # Local backend still rejects web_concurrency > llm_max_concurrent_generations
     with pytest.raises(ValidationError, match="exceeds LLM_MAX_CONCURRENT_GENERATIONS"):
         make_settings(

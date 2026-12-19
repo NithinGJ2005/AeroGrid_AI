@@ -18,6 +18,21 @@ from app.main import create_app
 from app.schemas import SourceCitationResponse
 
 
+
+def _seed_sample_directory(engine):
+    from sqlalchemy import text
+    with engine.begin() as conn:
+        conn.execute(text(
+            "INSERT INTO employee_directory (employee_id, display_name, department) VALUES "
+            "('EMP-001', 'Alice Chen', 'Engineering'), "
+            "('EMP-002', 'Bob Smith', 'Engineering'), "
+            "('EMP-003', 'Carol Danvers', 'Product'), "
+            "('EMP-004', 'David Miller', 'Human Resources'), "
+            "('EMP-005', 'Emma Watson', 'Finance') "
+            "ON CONFLICT (employee_id) DO NOTHING"
+        ))
+
+
 def make_production_settings(**overrides) -> Settings:
     """Return strict production settings meeting all security invariants."""
     values = {
@@ -31,6 +46,8 @@ def make_production_settings(**overrides) -> Settings:
         "audit_log_path": Path("tests/production_audit.jsonl"),
         "session_expiry_minutes": 60,
         "document_roots": [Path("./sample_docs")],
+        "rag_backend": "fts",
+        "db_catalog": "sample",
         "llm_enabled": True,
         "llm_base_url": "http://127.0.0.1:11434/v1",
         "llm_allowed_hosts": ["127.0.0.1"],
@@ -90,7 +107,8 @@ def test_production_rejects_insecure_configurations():
 def test_production_instance_disables_all_demo_access(pg_url: str, pg_clean):
     """Verify a production application instance disables quick sign-in, rejects demo credentials, and unmounts dev routes."""
     cfg = make_production_settings(database_url=pg_url)
-    account_store = AccountStore(is_production=True)
+    account_store = AccountStore(engine=pg_clean, is_production=True)
+    _seed_sample_directory(pg_clean)
     app = create_app(cfg, account_store=account_store)
     client = TestClient(app)
 
@@ -124,9 +142,10 @@ def test_production_instance_disables_all_demo_access(pg_url: str, pg_clean):
 def test_production_browser_cookies_and_csrf(pg_url: str, pg_clean):
     """Verify production browser login sets Secure cookies and requires CSRF protection."""
     cfg = make_production_settings(database_url=pg_url)
-    account_store = AccountStore(is_production=True)
+    account_store = AccountStore(engine=pg_clean, is_production=True)
     # Provision genuine production employee
     account_store.create_user("prod.alice", "ProductionPass2026!", "Alice Chen", ["engineer"])
+    _seed_sample_directory(pg_clean)
     app = create_app(cfg, account_store=account_store)
     client = TestClient(app)
 
@@ -162,7 +181,7 @@ def test_production_browser_cookies_and_csrf(pg_url: str, pg_clean):
 def test_complete_role_by_query_authorization_matrix(pg_url: str, pg_clean):
     """Verify backend authorization across all 5 roles and all 3 SQL catalog queries."""
     cfg = make_production_settings(database_url=pg_url)
-    account_store = AccountStore(is_production=True)
+    account_store = AccountStore(engine=pg_clean, is_production=True)
 
     # Provision authentic test accounts for all 5 enterprise roles
     users = {
@@ -173,6 +192,7 @@ def test_complete_role_by_query_authorization_matrix(pg_url: str, pg_clean):
         "admin": account_store.create_user("adm.sec", "AdmPass12345!", "Security Admin", ["admin"]),
     }
 
+    _seed_sample_directory(pg_clean)
     app = create_app(cfg, account_store=account_store)
     client = TestClient(app)
 
@@ -230,14 +250,22 @@ def test_complete_role_by_query_authorization_matrix(pg_url: str, pg_clean):
 def test_document_search_acl_isolation_matrix(pg_url: str, pg_clean):
     """Verify document search ACLs strictly isolate confidential documents across roles."""
     cfg = make_production_settings(database_url=pg_url)
-    account_store = AccountStore(is_production=True)
+    account_store = AccountStore(engine=pg_clean, is_production=True)
     users = {
         "employee": account_store.create_user("emp.bob", "EmpPass12345!", "Bob Smith", ["employee"]),
         "engineer": account_store.create_user("eng.alice", "EngPass12345!", "Alice Chen", ["engineer"]),
         "hr": account_store.create_user("hr.david", "HrPass123456!", "David Miller", ["hr"]),
         "admin": account_store.create_user("adm.sec", "AdmPass12345!", "Security Admin", ["admin"]),
     }
-    app = create_app(cfg, account_store=account_store)
+    from app.documents.service import DocumentIndexer
+    from conftest import DeterministicHashEmbedder
+
+    _idx = DocumentIndexer(
+        [Path("./sample_docs")], 800, 120, engine=pg_clean, embedder=DeterministicHashEmbedder(), mode="fts"
+    )
+    _idx.reindex()
+    _seed_sample_directory(pg_clean)
+    app = create_app(cfg, account_store=account_store, document_indexer=_idx)
     client = TestClient(app)
 
     tokens = {}

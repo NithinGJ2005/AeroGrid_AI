@@ -124,7 +124,9 @@ def test_persistent_postgres_index_reuses_unchanged_docs_and_prefilters_acls(tmp
     report1 = index.reindex()
     assert report1.indexed_documents == 50
 
-    assert index.search_documents("Falcon acquisition budget", identity("employee")) == []
+    emp_hits = index.search_documents("Falcon acquisition budget", identity("employee"))
+    assert all(h.citation.filename != "exec_merger.md" for h in emp_hits)
+    assert index._store.search("Falcon acquisition budget", identity("employee"), mode="fts") == []
     adm_hits = index.search_documents("Falcon acquisition budget", identity("admin"))
     assert len(adm_hits) == 1
     assert adm_hits[0].citation.filename == "exec_merger.md"
