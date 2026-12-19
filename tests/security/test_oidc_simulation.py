@@ -31,14 +31,20 @@ def untrusted_key_pair():
 
 @pytest.fixture
 def oidc_settings(tmp_path):
-    """Return Settings configured for OIDC authentication."""
+    """Return isolated Settings configured for OIDC authentication."""
     return Settings(
+        _env_file=None,
         app_name="AeroGrid AI OIDC Test",
         app_env=Environment.TEST,
         auth_mode=AuthMode.OIDC,
         oidc_issuer="https://sso.acme.internal/auth",
         oidc_jwks_url="https://sso.acme.internal/auth/jwks.json",
         auth_audience="enterprise-intranet-assistant",
+        role_permission_map={
+            "employee": ["chat:use", "documents:search", "database:read"],
+            "engineer": ["chat:use", "documents:search", "database:read", "engineering:read"],
+            "admin": ["chat:use", "documents:search", "database:read", "admin:diagnostics"],
+        },
         secret_key="test-secret-key-at-least-32-characters-long!",
         audit_log_path=str(tmp_path / "audit.jsonl"),
         enable_development_auth=False,
@@ -171,11 +177,11 @@ def test_oidc_untrusted_signature_rejected(oidc_settings, rsa_key_pair, untruste
         auth.authenticate(forged_token)
 
 
-def test_oidc_fastapi_endpoint_integration(oidc_settings, rsa_key_pair):
+def test_oidc_fastapi_endpoint_integration(oidc_settings, rsa_key_pair, pg_url):
     """Verify end-to-end FastAPI endpoint behavior with OIDC bearer authentication and RBAC."""
     private_key, public_key = rsa_key_pair
 
-    app = create_app(settings=oidc_settings)
+    app = create_app(settings=oidc_settings.model_copy(update={"database_url": pg_url}))
 
     mock_key = MagicMock()
     mock_key.key = public_key

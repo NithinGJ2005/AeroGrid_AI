@@ -685,6 +685,8 @@ class HybridDocumentStore:
                 ]
             vec_ids: list[int] = []
             if params["use_vec"] and params["query_vec"] is not None:
+                conn.execute(text("SET LOCAL hnsw.iterative_scan = 'relaxed_order'"))
+                conn.execute(text("SET LOCAL hnsw.ef_search = 80"))
                 vec_ids = [
                     int(r[0])
                     for r in conn.execute(
@@ -768,6 +770,8 @@ class HybridDocumentStore:
                 fts_ids = [int(r[0]) for r in fts_res.fetchall()]
             vec_ids: list[int] = []
             if params["use_vec"] and params["query_vec"] is not None:
+                await conn.execute(text("SET LOCAL hnsw.iterative_scan = 'relaxed_order'"))
+                await conn.execute(text("SET LOCAL hnsw.ef_search = 80"))
                 vec_res = await conn.execute(
                     _VEC_CANDIDATES_SQL,
                     {
