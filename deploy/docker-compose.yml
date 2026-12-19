@@ -118,6 +118,26 @@ services:
     tmpfs:
       - /tmp
 
+  frontend:
+    profiles: ["frontend"]
+    build:
+      context: ../frontend/enterprise-intranet-ai-assistant1
+      dockerfile: Dockerfile
+    container_name: intranet-frontend
+    restart: unless-stopped
+    environment:
+      - INTRANET_BACKEND_URL=http://app:8000
+    networks:
+      - internal_app
+    depends_on:
+      app:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
+
   redis-state:
     profiles: ["redis"]
     image: ${REDIS_IMAGE:-redis:7.4.12-alpine}
