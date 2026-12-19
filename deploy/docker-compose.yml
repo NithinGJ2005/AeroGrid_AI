@@ -1,9 +1,31 @@
 # Compose / Podman specification for internal deployment
-# Enforces outbound blocking, non-root execution, and isolated internal networks.
+# Enforces outbound blocking, non-root execution, isolated internal networks,
+# and PostgreSQL 16 + pgvector as the primary database.
 
 name: intranet-assistant
 
 services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: intranet-postgres
+    restart: unless-stopped
+    environment:
+      - POSTGRES_DB=${POSTGRES_DB:-aerogrid}
+      - POSTGRES_USER=${POSTGRES_USER:-aerogrid}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - internal_app
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-aerogrid} -d ${POSTGRES_DB:-aerogrid}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    security_opt:
+      - no-new-privileges:true
+
   reverse-proxy:
     image: nginx:1.27.2-alpine
     pull_policy: never
@@ -36,28 +58,35 @@ services:
     container_name: intranet-assistant-app
     restart: unless-stopped
     command: ["--workers", "${WEB_CONCURRENCY:-2}"]
+    depends_on:
+      postgres:
+        condition: service_healthy
     environment:
       - APP_ENV=production
       - DEBUG=false
       - HOST=0.0.0.0
       - PORT=8000
       - WEB_CONCURRENCY=${WEB_CONCURRENCY:-2}
-      - LLM_ADMISSION_BACKEND=${LLM_ADMISSION_BACKEND:-sqlite}
-      - LLM_ADMISSION_DB_PATH=/tmp/llm_admission.sqlite3
+      - DATABASE_URL=${DATABASE_URL:-postgresql+psycopg://aerogrid:${POSTGRES_PASSWORD}@postgres:5432/aerogrid}
+      - DATABASE_READ_ONLY_URL=${DATABASE_READ_ONLY_URL:-}
+      - DB_CATALOG=${DB_CATALOG:-enterprise}
+      - DATABASE_READ_ONLY=true
+      - DB_POOL_SIZE=${DB_POOL_SIZE:-10}
+      - DB_MAX_OVERFLOW=${DB_MAX_OVERFLOW:-20}
+      - RAG_BACKEND=${RAG_BACKEND:-hybrid}
+      - RAG_EMBEDDING_MODEL_DIR=${RAG_EMBEDDING_MODEL_DIR:-/models/bge-small-en-v1.5}
+      - LLM_ADMISSION_BACKEND=${LLM_ADMISSION_BACKEND:-postgres}
       - REDIS_URL=${REDIS_URL:-}
       - SECRET_KEY=${SECRET_KEY}
       - ENABLE_DEVELOPMENT_AUTH=false
       - AUTH_MODE=${AUTH_MODE:-local}
       - AUTH_AUDIENCE=enterprise-intranet-assistant
-      - AUTH_DB_PATH=/data/auth/auth.sqlite3
       - PASSWORD_HASH_ITERATIONS=${PASSWORD_HASH_ITERATIONS:-600000}
       - OIDC_ISSUER=${OIDC_ISSUER}
       - OIDC_JWKS_URL=${OIDC_JWKS_URL}
       - ROLE_PERMISSION_MAP=${ROLE_PERMISSION_MAP}
       - AUDIT_LOG_PATH=/var/log/app/audit.jsonl
       - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-["https://intranet-staging.company.internal"]}
-      - DATABASE_URL=${DATABASE_URL:-sqlite:///./sample_db.sqlite3}
-      - DATABASE_READ_ONLY=true
       - LLM_ENABLED=${LLM_ENABLED:-true}
       - LLM_BASE_URL=${LLM_BASE_URL:-http://host.docker.internal:11434/v1}
       - LLM_ALLOWED_HOSTS=${LLM_ALLOWED_HOSTS:-["host.docker.internal"]}
@@ -136,7 +165,7 @@ networks:
   # Network connected to reverse proxy for incoming requests
   egress_allowed:
     driver: bridge
-  # Internal network between proxy and FastAPI app
+  # Internal network between proxy, FastAPI app, and PostgreSQL
   internal_app:
     driver: bridge
     internal: true
@@ -145,8 +174,7 @@ networks:
   isolated_backend:
     driver: bridge
     internal: true
-    internal: true
 
 volumes:
   audit_data:
-  auth_data:
+  postgres_data:

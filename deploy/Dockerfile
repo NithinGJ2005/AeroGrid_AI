@@ -7,7 +7,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     APP_ENV=production \
     WEB_CONCURRENCY=2
 
-# Install essential runtime libraries if needed (PyMuPDF dependencies)
+# Install essential runtime libraries (PyMuPDF & curl healthcheck)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
@@ -21,7 +21,7 @@ WORKDIR /app
 
 # In an air-gapped environment, wheels are staged in ./deploy/wheelhouse/
 # If present, pip installs strictly from the internal wheelhouse offline.
-COPY pyproject.toml ./
+COPY pyproject.toml alembic.ini ./
 COPY deploy/wheelhouse/ ./wheelhouse/
 
 # Install dependencies using pinned pyproject.toml (offline wheelhouse if wheels exist, otherwise online pip)
@@ -31,10 +31,10 @@ RUN if [ -d "./wheelhouse" ] && [ -n "$(find ./wheelhouse -maxdepth 1 -name '*.w
         pip install --no-cache-dir -e .; \
     fi
 
-# Copy application source code and documentation
+# Copy application source code, Alembic migrations, and documentation
 COPY app ./app
+COPY migrations ./migrations
 COPY docs ./docs
-COPY sample_db.sqlite3 ./sample_db.sqlite3
 COPY sample_docs ./sample_docs
 COPY deploy/authorized_approvers.json ./deploy/authorized_approvers.json
 
@@ -43,13 +43,9 @@ RUN mkdir -p /etc/intranet-assistant && \
     cp deploy/authorized_approvers.json /etc/intranet-assistant/authorized_approvers.json && \
     chmod 0644 /etc/intranet-assistant/authorized_approvers.json
 
-# Pre-stage auth and log directories with non-root ownership
-RUN mkdir -p /data/auth /var/log/app
-COPY deploy/auth.staging.sqlite3 /data/auth/auth.sqlite3
-
-# Ensure strict file ownership
-RUN chown -R appuser:appgroup /app /data/auth /var/log/app && \
-    chmod 0660 /data/auth/auth.sqlite3
+# Pre-stage log directory with non-root ownership
+RUN mkdir -p /var/log/app && \
+    chown -R appuser:appgroup /app /var/log/app
 
 USER appuser:appgroup
 

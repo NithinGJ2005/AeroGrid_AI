@@ -1,5 +1,12 @@
--- Enterprise relational schema for AeroGrid AI (SQLite 3.41+ and PostgreSQL 15+ compatible)
--- For SQLite, execute PRAGMA foreign_keys = ON; before running DDL.
+-- Enterprise relational schema for AeroGrid AI (PostgreSQL 16+ with pgvector)
+-- Canonical schema management lives in Alembic migrations (migrations/versions/).
+-- This reference DDL mirrors the 6-table enterprise catalog plus sample employee_directory.
+
+CREATE TABLE IF NOT EXISTS employee_directory (
+    employee_id  TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    department   TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS departments (
     department_id     INTEGER PRIMARY KEY,
@@ -20,7 +27,7 @@ CREATE TABLE IF NOT EXISTS employees (
     title           TEXT NOT NULL,
     manager_sub     TEXT,
     location        TEXT NOT NULL,
-    hire_date       TEXT NOT NULL,
+    hire_date       DATE NOT NULL,
     status          TEXT NOT NULL CHECK (status IN ('active', 'on_leave', 'terminated'))
 );
 
@@ -29,10 +36,10 @@ CREATE TABLE IF NOT EXISTS leave_balances (
     employee_sub   TEXT NOT NULL REFERENCES employees(sub),
     fiscal_year    INTEGER NOT NULL,
     leave_type     TEXT NOT NULL CHECK (leave_type IN ('pto', 'sick', 'parental', 'bereavement')),
-    accrued_days   REAL NOT NULL CHECK (accrued_days >= 0),
-    used_days      REAL NOT NULL CHECK (used_days >= 0),
-    remaining_days REAL NOT NULL CHECK (remaining_days >= 0),
-    updated_at     TEXT NOT NULL,
+    accrued_days   NUMERIC(6, 2) NOT NULL CHECK (accrued_days >= 0),
+    used_days      NUMERIC(6, 2) NOT NULL CHECK (used_days >= 0),
+    remaining_days NUMERIC(6, 2) NOT NULL CHECK (remaining_days >= 0),
+    updated_at     TIMESTAMPTZ NOT NULL,
     UNIQUE (employee_sub, fiscal_year, leave_type)
 );
 
@@ -46,8 +53,8 @@ CREATE TABLE IF NOT EXISTS it_tickets (
     priority        TEXT NOT NULL CHECK (priority IN ('P1', 'P2', 'P3', 'P4')),
     status          TEXT NOT NULL CHECK (status IN ('open', 'in_progress', 'blocked', 'resolved', 'closed')),
     summary         TEXT NOT NULL,
-    created_at      TEXT NOT NULL,
-    updated_at      TEXT NOT NULL
+    created_at      TIMESTAMPTZ NOT NULL,
+    updated_at      TIMESTAMPTZ NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS engineering_services (
@@ -58,8 +65,8 @@ CREATE TABLE IF NOT EXISTS engineering_services (
     oncall_sub       TEXT NOT NULL REFERENCES employees(sub),
     tier             TEXT NOT NULL CHECK (tier IN ('tier0', 'tier1', 'tier2', 'tier3')),
     environment      TEXT NOT NULL CHECK (environment IN ('prod', 'staging', 'internal')),
-    slo_target_pct   REAL NOT NULL CHECK (slo_target_pct > 0 AND slo_target_pct <= 100),
-    last_incident_at TEXT,
+    slo_target_pct   NUMERIC(5, 2) NOT NULL CHECK (slo_target_pct > 0 AND slo_target_pct <= 100),
+    last_incident_at TIMESTAMPTZ,
     runbook_doc_id   TEXT NOT NULL
 );
 
@@ -74,13 +81,14 @@ CREATE TABLE IF NOT EXISTS budget_approvals (
     amount_usd      INTEGER NOT NULL CHECK (amount_usd > 0),
     status          TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'rejected')),
     justification   TEXT NOT NULL,
-    submitted_at    TEXT NOT NULL,
-    decided_at      TEXT
+    submitted_at    TIMESTAMPTZ NOT NULL,
+    decided_at      TIMESTAMPTZ
 );
 
-CREATE INDEX IF NOT EXISTS idx_employees_dept     ON employees(department_code, status);
-CREATE INDEX IF NOT EXISTS idx_leave_emp_year     ON leave_balances(employee_sub, fiscal_year);
-CREATE INDEX IF NOT EXISTS idx_tickets_dept_stat  ON it_tickets(department_code, status, priority);
-CREATE INDEX IF NOT EXISTS idx_tickets_requester  ON it_tickets(requester_sub, status);
-CREATE INDEX IF NOT EXISTS idx_services_dept_tier ON engineering_services(owner_dept_code, tier);
-CREATE INDEX IF NOT EXISTS idx_budgets_dept_qtr   ON budget_approvals(department_code, fiscal_quarter, status);
+CREATE INDEX IF NOT EXISTS idx_employee_directory_dept ON employee_directory(department, display_name);
+CREATE INDEX IF NOT EXISTS idx_employees_dept          ON employees(department_code, status);
+CREATE INDEX IF NOT EXISTS idx_leave_emp_year          ON leave_balances(employee_sub, fiscal_year);
+CREATE INDEX IF NOT EXISTS idx_tickets_dept_stat       ON it_tickets(department_code, status, priority);
+CREATE INDEX IF NOT EXISTS idx_tickets_requester       ON it_tickets(requester_sub, status);
+CREATE INDEX IF NOT EXISTS idx_services_dept_tier      ON engineering_services(owner_dept_code, tier);
+CREATE INDEX IF NOT EXISTS idx_budgets_dept_qtr        ON budget_approvals(department_code, fiscal_quarter, status);

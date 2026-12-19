@@ -1,4 +1,4 @@
--- Optional PostgreSQL 15+ defense-in-depth Row-Level Security migration for AeroGrid AI.
+-- Optional PostgreSQL 16+ defense-in-depth Row-Level Security migration for AeroGrid AI.
 -- Execute transactions using:
 --   SELECT set_config('app.ctx_sub', :sub, true),
 --          set_config('app.ctx_department', :dept, true),
@@ -6,7 +6,7 @@
 
 CREATE ROLE aerogrid_app_ro LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
 GRANT USAGE ON SCHEMA public TO aerogrid_app_ro;
-GRANT SELECT ON departments, employees, leave_balances, it_tickets, engineering_services, budget_approvals TO aerogrid_app_ro;
+GRANT SELECT ON employee_directory, departments, employees, leave_balances, it_tickets, engineering_services, budget_approvals TO aerogrid_app_ro;
 
 ALTER TABLE leave_balances ENABLE ROW LEVEL SECURITY;
 ALTER TABLE leave_balances FORCE ROW LEVEL SECURITY;
