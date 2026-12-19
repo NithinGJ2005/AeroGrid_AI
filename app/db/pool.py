@@ -88,7 +88,7 @@ def create_postgres_sync_engine(
 
 
 class PostgresPool:
-    """Unified lifecycle owner for primary async + sync PostgreSQL pools."""
+    """Unified lifecycle owner for primary async PostgreSQL pool + lazy sync engine."""
 
     def __init__(
         self,
@@ -98,16 +98,25 @@ class PostgresPool:
         max_overflow: int = 20,
     ) -> None:
         self.database_url = normalize_postgres_url(database_url, async_driver=False)
+        self._pool_size = pool_size
+        self._max_overflow = max_overflow
         self.async_engine = create_postgres_async_engine(
             database_url,
             pool_size=pool_size,
             max_overflow=max_overflow,
         )
-        self.sync_engine = create_postgres_sync_engine(
-            database_url,
-            pool_size=pool_size,
-            max_overflow=max_overflow,
-        )
+        self._sync_engine: Engine | None = None
+
+    @property
+    def sync_engine(self) -> Engine:
+        """Lazily construct the sync engine only when a sync/CLI caller accesses it."""
+        if self._sync_engine is None:
+            self._sync_engine = create_postgres_sync_engine(
+                self.database_url,
+                pool_size=self._pool_size,
+                max_overflow=self._max_overflow,
+            )
+        return self._sync_engine
 
     async def ping(self) -> bool:
         async with self.async_engine.connect() as conn:
@@ -116,7 +125,9 @@ class PostgresPool:
 
     async def aclose(self) -> None:
         await self.async_engine.dispose()
-        self.sync_engine.dispose()
+        if self._sync_engine is not None:
+            self._sync_engine.dispose()
 
     def close(self) -> None:
-        self.sync_engine.dispose()
+        if self._sync_engine is not None:
+            self._sync_engine.dispose()
