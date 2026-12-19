@@ -43,7 +43,7 @@ def oidc_settings(tmp_path):
         role_permission_map={
             "employee": ["chat:use", "documents:search", "database:read"],
             "engineer": ["chat:use", "documents:search", "database:read", "engineering:read"],
-            "admin": ["chat:use", "documents:search", "database:read", "admin:diagnostics"],
+            "admin": ["chat:use", "documents:search", "database:read", "admin:diagnostics", "audit:read"],
         },
         secret_key="test-secret-key-at-least-32-characters-long!",
         audit_log_path=str(tmp_path / "audit.jsonl"),
