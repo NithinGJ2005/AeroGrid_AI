@@ -12,15 +12,18 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
 import shutil
-import sqlite3
 import statistics
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from sqlalchemy import Engine, text
+
 from app.auth.service import Identity
+from app.db.pool import create_postgres_sync_engine
 from app.documents.hybrid import HybridDocumentStore, LocalOnnxEmbedder
 
 PARTITIONS: tuple[str, ...] = (
@@ -123,13 +126,13 @@ def _cuad_query_from_file(path: Path) -> str:
     return f"confidentiality termination and indemnification clauses in {label}"
 
 
-def _build_eval_queries(index_db: Path, corpus_root: Path, target_total: int = 120) -> list[EvalQuery]:
-    """Build up to 120 deterministic multi-role evaluation queries from indexed documents."""
-    conn = sqlite3.connect(f"file:{index_db.resolve().as_posix()}?mode=ro", uri=True)
-    try:
-        rel_paths = [str(r[0]) for r in conn.execute("SELECT rel_path FROM documents ORDER BY rel_path").fetchall()]
-    finally:
-        conn.close()
+def _build_eval_queries(engine: Engine, corpus_root: Path, target_total: int = 120) -> list[EvalQuery]:
+    """Build up to 120 deterministic multi-role evaluation queries from indexed PostgreSQL docs."""
+    with engine.connect() as conn:
+        rel_paths = [
+            str(r[0])
+            for r in conn.execute(text("SELECT rel_path FROM documents ORDER BY rel_path")).fetchall()
+        ]
 
     by_part: dict[str, list[str]] = {p: [] for p in PARTITIONS}
     for rp in rel_paths:
@@ -311,24 +314,28 @@ def _run_acl_leakage_matrix(store: HybridDocumentStore, queries: list[EvalQuery]
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Evaluate 5-role hybrid RAG quality, latency, and ACL isolation.")
+    parser = argparse.ArgumentParser(description="Evaluate 5-role PostgreSQL pgvector hybrid RAG quality, latency, and ACL isolation.")
     parser.add_argument("--corpus", type=Path, default=Path("data/corpus_bundle"))
     parser.add_argument("--model", type=Path, default=Path("models/bge-small-en-v1.5"))
-    parser.add_argument("--index", type=Path, default=Path("data/hybrid_index.sqlite3"))
+    parser.add_argument("--database-url", type=str, default=os.environ.get("DATABASE_URL", ""))
     parser.add_argument("--subset-dir", type=Path, default=Path("data/_eval_corpus_subset"))
-    parser.add_argument("--skip-index", action="store_true", help="Reuse an existing --index database.")
+    parser.add_argument("--skip-index", action="store_true", help="Reuse already-indexed PostgreSQL documents.")
     parser.add_argument(
         "--caps",
         type=str,
         default="",
-        help="Optional per-partition caps, e.g. '01_general_employee=28,02_engineering=100,03_hr_people=100,04_analyst_legal=15,05_security_admin=50' (0 = all).",
+        help="Optional per-partition caps, e.g. '01_general_employee=28,02_engineering=100,03_hr_people=100,04_analyst_legal=12,05_security_admin=45' (0 = all).",
     )
     parser.add_argument("--threads", type=int, default=4, help="ONNX Runtime intra-op CPU threads.")
     parser.add_argument("--json-out", type=Path, default=None)
     args = parser.parse_args()
 
+    if not args.database_url:
+        raise SystemExit("DATABASE_URL (or --database-url) must be configured for PostgreSQL RAG evaluation.")
+
+    engine = create_postgres_sync_engine(args.database_url, pool_size=4, max_overflow=4)
     embedder = LocalOnnxEmbedder(args.model, intra_op_threads=args.threads)
-    store = HybridDocumentStore(args.index, embedder=embedder)
+    store = HybridDocumentStore(engine=engine, embedder=embedder)
 
     corpus_root = args.corpus
     index_report: dict[str, int] | None = None
@@ -345,17 +352,16 @@ def main() -> None:
         t0 = time.perf_counter()
         index_report = store.index_corpus(corpus_root)
         index_sec = time.perf_counter() - t0
-        db_mib = args.index.stat().st_size / (1024 * 1024)
-        print(f"Indexed {index_report} in {index_sec:.2f}s (db size: {db_mib:.2f} MiB)")
+        print(f"Indexed {index_report} into PostgreSQL + pgvector in {index_sec:.2f}s")
 
-    queries = _build_eval_queries(args.index, corpus_root, target_total=120)
+    queries = _build_eval_queries(engine, corpus_root, target_total=120)
     role_counts: dict[str, int] = {}
     for q in queries:
         role_counts[q.role] = role_counts.get(q.role, 0) + 1
     print(f"Built {len(queries)} evaluation queries across roles: {dict(sorted(role_counts.items()))}")
 
     mode_results = []
-    for mode in ("bm25", "dense", "hybrid"):
+    for mode in ("fts", "dense", "hybrid"):
         res = _evaluate_mode(store, queries, mode)
         mode_results.append(res)
         print(
@@ -375,8 +381,7 @@ def main() -> None:
     if args.json_out is not None:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
         payload = {
-            "index_db": str(args.index),
-            "index_size_mib": round(args.index.stat().st_size / (1024 * 1024), 2),
+            "backend": "postgresql+pgvector",
             "index_report": index_report,
             "index_seconds": round(index_sec, 2),
             "query_counts_by_role": dict(sorted(role_counts.items())),
@@ -387,6 +392,7 @@ def main() -> None:
         args.json_out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
     store.close()
+    engine.dispose()
     if leaks > 0:
         raise SystemExit(1)
 

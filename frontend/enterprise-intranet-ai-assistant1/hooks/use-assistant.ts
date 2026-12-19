@@ -116,7 +116,7 @@ export function useAssistant({ onUnauthorized }: { onUnauthorized: () => void })
           durationMs: Math.round(latencyMs * 0.42),
           detail:
             toolCall.tool === 'query_database'
-              ? `Executed approved template ${toolCall.args.template} on catalog.db (read-only)`
+              ? `Executed approved template ${toolCall.args.template} on PostgreSQL (read-only)`
               : `Scanned ${8 + citations.length * 4} indexed chunks from ${firstFile ? `/data/documents/${firstFile}` : String(toolCall.args.folder ?? '/data/documents')}`,
           summary: `${citations.length} citation${citations.length === 1 ? '' : 's'} retrieved`,
         }

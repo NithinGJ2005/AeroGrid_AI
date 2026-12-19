@@ -72,15 +72,14 @@ PASSWORD_HASH_ITERATIONS=600000
 # Strict HTTPS origin binding (no plaintext HTTP or localhost)
 ALLOWED_ORIGINS=["{validated_origin}"]
 
-# Durable paths
-AUTH_DB_PATH=/data/auth/auth.sqlite3
+# Durable paths & PostgreSQL 16 + pgvector
 AUDIT_LOG_PATH=/var/log/app/audit.jsonl
-
-# Internal Database & Document Roots
-DATABASE_URL=sqlite:///./sample_db.sqlite3
+DATABASE_URL=postgresql+psycopg://aerogrid:CHANGE_ME_STRONG_POSTGRES_PASSWORD@postgres:5432/aerogrid
+DB_CATALOG=enterprise
 DATABASE_READ_ONLY=true
 DATABASE_QUERY_TIMEOUT_SECONDS=10
 DATABASE_MAX_RESULT_ROWS=100
+LLM_ADMISSION_BACKEND=postgres
 
 DOCUMENT_ROOTS=["/data/documents"]
 DOCUMENT_CHUNK_SIZE=800

@@ -20,7 +20,7 @@ import time
 from pathlib import Path
 import requests
 
-from app.auth.accounts import SqliteAuthStore
+from app.auth.accounts import PostgresAuthStore
 
 PROD_HOST = "127.0.0.1"
 PROD_PORT = "8001"
@@ -28,29 +28,31 @@ PROD_URL = f"http://{PROD_HOST}:{PROD_PORT}"
 HTTPS_ORIGIN = "https://intranet.company.internal"
 
 
-def setup_production_db(admin_password: str, db_path: Path):
-    if db_path.exists():
-        db_path.unlink()
+def setup_production_db(admin_password: str, database_url: str):
     # Create production auth store and provision one genuine production security admin
-    store = SqliteAuthStore(db_path=str(db_path), is_production=True, iterations=600_000)
-    store.create_user(
-        username="corp.admin",
-        password=admin_password,
-        full_name="Corporate Security Administrator",
-        roles=["admin"],
-    )
+    store = PostgresAuthStore(database_url=database_url, is_production=True, iterations=600_000)
+    try:
+        store.create_user(
+            username="corp.admin",
+            password=admin_password,
+            full_name="Corporate Security Administrator",
+            roles=["admin"],
+        )
+    finally:
+        store.close()
     print("Provisioned genuine production user 'corp.admin'.")
 
 
 def run_smoke_test():
-    # Use isolated temporary directory for test DB and audit logs
+    database_url = os.environ.get("TEST_DATABASE_URL") or os.environ.get("DATABASE_URL")
+    if not database_url:
+        raise SystemExit("TEST_DATABASE_URL (or DATABASE_URL) pointing to PostgreSQL 16 + pgvector is required.")
     temp_dir = Path(tempfile.mkdtemp(prefix="prod_smoke_")).resolve()
-    db_path = temp_dir / "prod_live_auth.sqlite3"
     audit_path = temp_dir / "prod_live_audit.jsonl"
 
     # Generate a fresh ephemeral password for this smoke-test run
     smoke_admin_password = secrets.token_urlsafe(32)
-    setup_production_db(smoke_admin_password, db_path)
+    setup_production_db(smoke_admin_password, database_url)
 
     # Generate an ephemeral cryptographically random 256-bit secret key
     ephemeral_secret = secrets.token_hex(32)
@@ -72,9 +74,9 @@ def run_smoke_test():
         "AUTH_MODE": "local",
         "HOST": PROD_HOST,
         "PORT": PROD_PORT,
-        "AUTH_DB_PATH": str(db_path),
         "AUDIT_LOG_PATH": str(audit_path),
-        "DATABASE_URL": "sqlite:///./sample_db.sqlite3",
+        "DATABASE_URL": database_url,
+        "LLM_ADMISSION_BACKEND": "postgres",
         "DOCUMENT_ROOTS": '["./sample_docs"]',
         "LLM_ENABLED": "true",
         "LLM_BASE_URL": "http://127.0.0.1:11434/v1",

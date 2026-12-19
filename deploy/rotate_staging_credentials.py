@@ -3,13 +3,13 @@
 Rotates persistent staging accounts to fresh cryptographically secure credentials
 generated via OS CSPRNG (secrets module). Safely persists credentials in the approved
 secret store (.env.staging) with owner-only permissions and synchronizes the staging
-SQLite authentication store.
+PostgreSQL authentication store.
 
 Invariants:
 1. Zero secrets, tokens, or hashes are printed to console, logs, or stdout.
 2. Eliminates any hardcoded or unknown fallback credentials.
 3. Atomically updates database hashes, salts, and increments token version.
-4. Records durable administrative audit events in admin_audit_events.
+4. Records durable administrative audit events in audit_logs.
 5. Strictly validates that old exposed passwords are rejected and new credentials authenticate.
 """
 
@@ -26,7 +26,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from app.auth.accounts import SqliteAuthStore
+from app.auth.accounts import PostgresAuthStore
 
 STAGING_USERS = ["staff.engineer", "hr.partner"]
 STAGING_ADMIN = "corp.admin"
@@ -91,18 +91,18 @@ def update_env_file(env_path: Path, user_pw: str, admin_pw: str) -> None:
 
 def rotate_credentials(
     env_file: Path = Path("deploy/.env.staging"),
-    db_path: Path = Path("deploy/auth.staging.sqlite3"),
+    database_url: str | None = None,
     revoked_password: str | None = None,
 ) -> bool:
-    """Execute controlled rotation across secret store and database."""
+    """Execute controlled rotation across secret store and PostgreSQL database."""
+    target_dsn = database_url or os.environ.get("DATABASE_URL")
     print("================================================================================")
     print("         AEROGRID AI — CONTROLLED STAGING CREDENTIAL ROTATION                   ")
     print("================================================================================")
     print(f"[SECURITY] Target Secret Store: {env_file.resolve()}")
-    print(f"[SECURITY] Target Auth Store:   {db_path.resolve()}")
 
-    if not db_path.exists():
-        print(f"[ERROR] Auth database does not exist at {db_path.resolve()}", file=sys.stderr)
+    if not target_dsn:
+        print("[ERROR] DATABASE_URL (or --database-url) must be provided.", file=sys.stderr)
         return False
 
     # 1. Generate fresh CSPRNG credentials
@@ -114,8 +114,8 @@ def rotate_credentials(
     update_env_file(env_file, new_user_pw, new_admin_pw)
     print(f"[SECURITY] Persisted new credentials to secret store with owner-only permissions.")
 
-    # 3. Synchronize database accounts via approved SqliteAuthStore.reset_password
-    store = SqliteAuthStore(db_path=str(db_path), is_production=True, iterations=600_000)
+    # 3. Synchronize database accounts via approved PostgresAuthStore.reset_password
+    store = PostgresAuthStore(database_url=target_dsn, is_production=True, iterations=600_000)
 
     for username in STAGING_USERS:
         ok = store.reset_password(username, new_user_pw, actor="admin_controlled_rotation")
@@ -189,9 +189,9 @@ def rotate_credentials(
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Rotate persistent staging credentials securely.")
     parser.add_argument("--env-file", type=Path, default=Path("deploy/.env.staging"), help="Path to staging .env file")
-    parser.add_argument("--db-path", type=Path, default=Path("deploy/auth.staging.sqlite3"), help="Path to staging SQLite database")
+    parser.add_argument("--database-url", type=str, default=os.environ.get("DATABASE_URL"), help="PostgreSQL DATABASE_URL")
     args = parser.parse_args()
 
-    success = rotate_credentials(env_file=args.env_file, db_path=args.db_path)
+    success = rotate_credentials(env_file=args.env_file, database_url=args.database_url)
     if not success:
         sys.exit(1)

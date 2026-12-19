@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AST SQL & FTS5 entry-point auditor for AeroGrid AI's persistence modules."""
+"""AST SQL entry-point auditor for AeroGrid AI's PostgreSQL persistence modules."""
 from __future__ import annotations
 
 import ast
@@ -8,8 +8,10 @@ import sys
 from pathlib import Path
 
 TARGET_FILES = (
+    "app/db/pool.py",
     "app/db/service.py",
     "app/db/catalog.py",
+    "app/documents/hybrid.py",
     "app/documents/service.py",
     "app/auth/accounts.py",
     "app/orchestration/memory.py",

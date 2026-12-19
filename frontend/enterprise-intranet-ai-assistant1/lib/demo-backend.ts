@@ -111,7 +111,7 @@ Results returned from the approved \`staff_directory_by_department\` template. C
 - **Last directory sync:** today, 06:00 UTC`,
       citations: [
         {
-          filename: 'catalog.db › staff_directory',
+          filename: 'postgresql › staff_directory',
           page: 1,
           document_id: 'sql_tpl_staff_dept',
           section: 'Template: staff_directory_by_department',
@@ -228,7 +228,7 @@ Per **IT Security & Compliance Guidelines v4.2**, all production credentials mus
 - Infrastructure is tracking **6% above** linear burn — review planned for the Q4 checkpoint.`,
       citations: [
         {
-          filename: 'catalog.db › dept_budgets',
+          filename: 'postgresql › dept_budgets',
           page: 1,
           document_id: 'sql_tpl_budget_dept',
           section: 'Template: department_budget_lookup',

@@ -71,7 +71,7 @@ export function planToolCall(message: string, scope: Scope, folders: string[]): 
       tool: 'query_database',
       args: { template, department: 'Data Engineering' },
       status: 'running',
-      detail: `Binding parameters for approved template ${template} on catalog.db (read-only)...`,
+      detail: `Binding parameters for approved template ${template} on PostgreSQL (read-only)...`,
     }
   }
   const query = message
@@ -135,7 +135,7 @@ export const SEED_CONVERSATIONS: Conversation[] = [
     tool: 'query_database',
     args: { template: 'department_budget_lookup', department: 'Data Engineering', fy: 2026 },
     status: 'complete',
-    detail: 'Executed approved template department_budget_lookup on catalog.db (read-only)',
+    detail: 'Executed approved template department_budget_lookup on PostgreSQL (read-only)',
   }),
   seed('c3', 'Parental leave eligibility after 90 days', DAY + 3 * HOUR, 'docs', {
     tool: 'search_documents',
@@ -153,7 +153,7 @@ export const SEED_CONVERSATIONS: Conversation[] = [
     tool: 'query_database',
     args: { template: 'staff_directory_by_department', department: 'Data Engineering' },
     status: 'complete',
-    detail: 'Executed approved template staff_directory_by_department on catalog.db (read-only)',
+    detail: 'Executed approved template staff_directory_by_department on PostgreSQL (read-only)',
   }),
 ]
 

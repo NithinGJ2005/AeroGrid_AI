@@ -5,7 +5,7 @@ Produces a 600-1,000+ document corpus from permissively licensed GitHub reposito
   - kubernetes/website (CC-BY-4.0)
   - docker/docs (Apache-2.0)
 Plus 45 linked engineering service runbooks (runbooks/svc-core-01..45.md) matching
-enterprise.sqlite3 engineering_services.runbook_doc_id, partitioned across all 5 roles
+PostgreSQL engineering_services.runbook_doc_id, partitioned across all 5 roles
 with directory _acl_policy.json manifests, .acl.json sidecars, and SHA-256 manifest.json.
 """
 from __future__ import annotations
@@ -123,7 +123,7 @@ def stage_linked_service_runbooks(
     counts: dict[str, int],
     manifest_entries: list[dict[str, Any]],
 ) -> None:
-    """Write 45 engineering runbooks matching enterprise.sqlite3 engineering_services.runbook_doc_id."""
+    """Write 45 engineering runbooks matching PostgreSQL engineering_services.runbook_doc_id."""
     runbook_dir = out_dir / "02_engineering" / "runbooks"
     runbook_dir.mkdir(parents=True, exist_ok=True)
     for sid in range(1, 46):

@@ -199,7 +199,8 @@ The repository contains both a FastAPI-served static UI in `app/static/` and a m
 | **Nginx** | Reverse proxy, TLS termination, headers, and rate limiting |
 | **Docker Compose / Podman** | Single-host container orchestration |
 | **vLLM-compatible service** | Documented internal model-serving path |
-| **SQLite** | Local authentication/session and administrative audit persistence |
+| **PostgreSQL 16 + pgvector** | Primary ACID database for users/RBAC, sessions, audit logs, conversations, catalog queries, and hybrid HNSW + `tsvector` GIN document retrieval |
+| **Alembic** | Versioned database schema migrations (`alembic upgrade head`) |
 | **pytest / pytest-asyncio** | Unit, integration, and security tests |
 | **Capacity benchmark harness** | Exercises inference admission and overload behavior |
 
@@ -253,9 +254,16 @@ The production database engine/driver and exact local model must be selected and
    cp .env.example .env
    ```
 
-   Edit `.env` for the local environment. Replace example secrets with a fresh, non-production secret of at least 32 characters. Never commit `.env`, real credentials, tokens, private keys, production data, or model weights. Local development defaults are not production settings.
+   Edit `.env` for the local environment. Replace example secrets with a fresh, non-production secret of at least 32 characters and set `DATABASE_URL` to your PostgreSQL 16 + `pgvector` instance. Never commit `.env`, real credentials, tokens, private keys, production data, or model weights. Local development defaults are not production settings.
 
-4. **Start the API:**
+4. **Start PostgreSQL 16 + pgvector and apply migrations:**
+   ```powershell
+   docker compose -f deploy/docker-compose.yml up -d postgres
+   alembic upgrade head
+   python scripts/seed_enterprise_db.py --database-url $env:DATABASE_URL
+   ```
+
+5. **Start the API:**
    ```powershell
    python -m uvicorn app.main:create_app --factory --host 127.0.0.1 --port 8000
    ```
