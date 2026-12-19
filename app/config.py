@@ -135,6 +135,13 @@ class Settings(BaseSettings):
         description="Explicit development-only demo accounts. Strictly purged in production.",
     )
 
+    @field_validator("audit_log_path", "rag_embedding_model_dir", "secret_key_file", mode="before")
+    @classmethod
+    def empty_path_to_none(cls, v: Any) -> Any:
+        if isinstance(v, str) and not v.strip():
+            return None
+        return v
+
     @field_validator("database_url", "database_read_only_url")
     @classmethod
     def validate_postgres_dsn(cls, v: str | None) -> str | None:

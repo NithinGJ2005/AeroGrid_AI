@@ -51,6 +51,8 @@ class JsonlAuditSink:
     """
 
     def __init__(self, path: Path) -> None:
+        if str(path).strip() in ("", ".") or (path.exists() and path.is_dir()):
+            raise ValueError(f"AUDIT_LOG_PATH must be a file path, not a directory: {path}")
         path.parent.mkdir(parents=True, exist_ok=True)
         self._path = path
         self._lock = threading.Lock()

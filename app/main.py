@@ -140,6 +140,7 @@ class RequestContextMiddleware:
         except Exception:
             logger.error(
                 "unhandled_request_error",
+                exc_info=True,
                 extra={"request_id": request_id, "correlation_id": correlation_id},
             )
             if not response_started:
