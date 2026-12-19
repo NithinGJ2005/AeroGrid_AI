@@ -32,6 +32,7 @@ from app.db.service import (
 from app.documents.service import DocumentIndexer
 from app.llm.service import InferenceOverloaded, InferenceUnavailable, LocalLLMClient
 from app.logging_config import configure_logging
+from app.routers.ui_summary import router as ui_summary_router
 from app.orchestration.mcp import (
     DatabaseQueryMCPTool,
     DocumentSearchMCPTool,
@@ -500,6 +501,8 @@ def create_app(
             "An error occurred while executing the tool.",
             getattr(request.state, "request_id", str(uuid.uuid4())),
         )
+
+    app.include_router(ui_summary_router)
 
     @app.get("/health/live", response_model=HealthResponse, tags=["operations"])
     async def liveness(request: Request) -> HealthResponse:
