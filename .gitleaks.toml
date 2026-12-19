@@ -1,0 +1,43 @@
+title = "AeroGrid AI Secret Detection Policy"
+minVersion = "8.25.0"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "aerogrid-hardcoded-signing-or-csrf-key"
+description = "Hardcoded AeroGrid signing, CSRF, or session secret literal"
+regex = '''(?i)(?:AEROGRID_)?(?:SECRET_KEY|SIGNING_KEY|CSRF_SECRET|JWT_SECRET|SESSION_SECRET)\s*[:=]\s*["']([^"'\s]{12,})["']'''
+secretGroup = 1
+keywords = ["secret_key", "signing_key", "csrf_secret", "jwt_secret", "session_secret"]
+tags = ["aerogrid", "p0"]
+
+[[rules]]
+id = "aerogrid-compose-secret-fallback"
+description = "Insecure shell fallback default for secret variable in Compose/scripts"
+regex = '''\$\{([A-Z0-9_]*(?:SECRET|PASSWORD|TOKEN|KEY|CREDENTIAL)[A-Z0-9_]*):-([^}\s]+)\}'''
+secretGroup = 1
+keywords = [":-"]
+tags = ["aerogrid", "docker"]
+
+[[allowlists]]
+description = "Ignore vendored React bundles, lockfiles, and non-secret iteration count"
+paths = [
+    '''^app/static/vendor/''',
+    '''package-lock\.json$''',
+    '''pnpm-lock\.yaml$''',
+    '''\.egg-info/''',
+]
+regexes = ['''PASSWORD_HASH_ITERATIONS''']
+
+[[allowlists]]
+description = "Allow explicit non-functional placeholders in .env.example and templates"
+condition = "AND"
+paths = ['''^\.env\.example$''', '''\.template$''']
+regexes = ['''CHANGE_ME_''', '''REPLACE_WITH_''']
+
+[[allowlists]]
+description = "Allow clearly prefixed synthetic test-only fixture tokens strictly under tests/"
+condition = "AND"
+paths = ['''^tests/''']
+regexes = ['''TEST_FIXTURE_ONLY_[A-Za-z0-9_-]+''']

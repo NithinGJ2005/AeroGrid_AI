@@ -41,6 +41,31 @@ ALLOWED_PERMISSIONS = frozenset(
 )
 
 
+DISALLOWED_SECRET_PLACEHOLDERS = (
+    "enterprise-intranet-assistant-secret-key-32chars",
+    "replace-with",
+    "replace_with",
+    "change_me",
+    "changeme",
+    "dev-secret",
+    "password123",
+    "secret123",
+    "example-secret",
+)
+
+
+def _read_secret_file(path: Path | None) -> str | None:
+    if path is None:
+        return None
+    return path.read_text(encoding="utf-8").strip()
+
+
+def _default_dev_demo_accounts() -> list[dict[str, Any]]:
+    from app.auth.accounts import DEFAULT_DEV_DEMO_ACCOUNTS
+
+    return [dict(item) for item in DEFAULT_DEV_DEMO_ACCOUNTS]
+
+
 class Settings(BaseSettings):
     """Settings loaded only from environment variables or an explicitly supplied env file."""
 
@@ -57,7 +82,8 @@ class Settings(BaseSettings):
     host: str = "127.0.0.1"
     port: int = Field(default=8000, ge=1, le=65535)
     web_concurrency: int = Field(default=1, ge=1, le=32)
-    secret_key: SecretStr = Field(min_length=32)
+    secret_key: SecretStr | None = None
+    secret_key_file: Path | None = None
     enable_development_auth: bool = True
     auth_mode: AuthMode = AuthMode.DEVELOPMENT
     auth_audience: str = Field(default="enterprise-intranet-assistant", min_length=1)
@@ -103,13 +129,7 @@ class Settings(BaseSettings):
     conversation_retention_days: int = Field(default=30, ge=1, le=3650)
     anyio_thread_limiter: int = Field(default=60, ge=10, le=1000, description="AnyIO thread pool limiter per process (default 60)")
     dev_demo_accounts: list[dict[str, Any]] = Field(
-        default_factory=lambda: [
-            {"username": "alice.chen", "label": "Alice Chen (Engineer)", "roles": ["engineer"], "full_name": "Alice Chen", "password": os.environ.get("DEV_DEMO_PASSWORD_ALICE", "EngineeringLead2026!")},
-            {"username": "david.miller", "label": "David Miller (HR)", "roles": ["hr"], "full_name": "David Miller", "password": os.environ.get("DEV_DEMO_PASSWORD_DAVID", "HRPartner2026!")},
-            {"username": "bob.smith", "label": "Bob Smith (Employee)", "roles": ["employee"], "full_name": "Bob Smith", "password": os.environ.get("DEV_DEMO_PASSWORD_BOB", "StaffEngineer2026!")},
-            {"username": "emma.watson", "label": "Emma Watson (Analyst)", "roles": ["analyst"], "full_name": "Emma Watson", "password": os.environ.get("DEV_DEMO_PASSWORD_EMMA", "FinanceAnalyst2026!")},
-            {"username": "admin.system", "label": "Admin (Security)", "roles": ["admin"], "full_name": "Security Administrator", "password": os.environ.get("DEV_DEMO_ADMIN_PASSWORD", "AdminSecurity2026!")},
-        ],
+        default_factory=_default_dev_demo_accounts,
         description="Explicit development-only demo accounts. Strictly purged in production.",
     )
 
@@ -148,6 +168,13 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def production_security_invariants(self) -> "Settings":
+        if self.secret_key is None and self.secret_key_file is not None:
+            loaded = _read_secret_file(self.secret_key_file)
+            if loaded:
+                self.secret_key = SecretStr(loaded)
+        if self.secret_key is None or len(self.secret_key.get_secret_value()) < 32:
+            raise ValueError("SECRET_KEY (or SECRET_KEY_FILE) must be configured with at least 32 characters")
+
         if self.app_env is Environment.PRODUCTION or not self.enable_development_auth:
             self.dev_demo_accounts = []
         if self.app_env is Environment.PRODUCTION:
@@ -168,10 +195,9 @@ class Settings(BaseSettings):
                 raise ValueError("LLM_ENABLED=true and LLM_BASE_URL are required in production")
             if not self.llm_allowed_hosts:
                 raise ValueError("LLM_ALLOWED_HOSTS is required in production")
-            if self.secret_key.get_secret_value() in (
-                "enterprise-intranet-assistant-secret-key-32chars",
-                "s" * 32,
-                "d" * 32,
+            raw_secret = self.secret_key.get_secret_value()
+            if raw_secret in ("s" * 32, "d" * 32) or any(
+                marker in raw_secret.lower() for marker in DISALLOWED_SECRET_PLACEHOLDERS
             ):
                 raise ValueError("Default demonstration secret_key is not permitted in production")
             if self.password_hash_iterations < 600_000:
