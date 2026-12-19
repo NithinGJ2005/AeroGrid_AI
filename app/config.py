@@ -124,6 +124,11 @@ class Settings(BaseSettings):
     llm_admission_backend: Literal["local", "postgres", "redis"] = "local"
     llm_admission_lease_ttl_seconds: int = Field(default=90, ge=10, le=1800)
     redis_url: str | None = None
+    redis_state_url: str | None = None
+    redis_cache_url: str | None = None
+    redis_fallback_to_postgres: bool = True
+    redis_connect_timeout_seconds: float = Field(default=1.0, ge=0.1, le=30.0)
+    redis_socket_timeout_seconds: float = Field(default=0.5, ge=0.1, le=30.0)
     llm_internal_only: bool = True
     llm_native_tool_calling: bool = False
     orchestration_max_iterations: int = Field(default=3, ge=1, le=10)

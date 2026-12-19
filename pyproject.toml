@@ -32,6 +32,9 @@ rag = [
   "tokenizers>=0.20.0",
   "numpy>=1.26.0",
 ]
+redis = [
+  "redis>=5.2.0,<8.0.0",
+]
 
 [tool.setuptools.packages.find]
 where = ["."]

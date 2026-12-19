@@ -77,6 +77,9 @@ services:
       - RAG_EMBEDDING_MODEL_DIR=${RAG_EMBEDDING_MODEL_DIR:-/models/bge-small-en-v1.5}
       - LLM_ADMISSION_BACKEND=${LLM_ADMISSION_BACKEND:-postgres}
       - REDIS_URL=${REDIS_URL:-}
+      - REDIS_STATE_URL=${REDIS_STATE_URL:-}
+      - REDIS_CACHE_URL=${REDIS_CACHE_URL:-}
+      - REDIS_FALLBACK_TO_POSTGRES=${REDIS_FALLBACK_TO_POSTGRES:-true}
       - SECRET_KEY=${SECRET_KEY}
       - ENABLE_DEVELOPMENT_AUTH=false
       - AUTH_MODE=${AUTH_MODE:-local}
@@ -115,15 +118,52 @@ services:
     tmpfs:
       - /tmp
 
-  redis:
+  redis-state:
     profiles: ["redis"]
-    image: redis:7.4-alpine
+    image: ${REDIS_IMAGE:-redis:7.4.12-alpine}
     pull_policy: never
-    container_name: intranet-redis
+    container_name: intranet-redis-state
     restart: unless-stopped
-    command: ["redis-server", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction", "--save", ""]
+    read_only: true
+    mem_limit: 128m
+    command: ["redis-server", "/usr/local/etc/redis/redis-state.conf"]
+    volumes:
+      - ./redis/redis-state.conf:/usr/local/etc/redis/redis-state.conf:ro
+      - ${REDIS_STATE_ACL_FILE:-./redis/users-state.acl}:/usr/local/etc/redis/users.acl:ro
+      - redis_state_data:/data
+    tmpfs:
+      - /tmp
     networks:
       - internal_app
+    healthcheck:
+      test: ["CMD", "redis-cli", "--user", "health", "--pass", "${REDIS_HEALTH_PASS:-}", "PING"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    security_opt:
+      - no-new-privileges:true
+
+  redis-cache:
+    profiles: ["redis"]
+    image: ${REDIS_IMAGE:-redis:7.4.12-alpine}
+    pull_policy: never
+    container_name: intranet-redis-cache
+    restart: unless-stopped
+    read_only: true
+    mem_limit: 384m
+    command: ["redis-server", "/usr/local/etc/redis/redis-cache.conf"]
+    volumes:
+      - ./redis/redis-cache.conf:/usr/local/etc/redis/redis-cache.conf:ro
+      - ${REDIS_CACHE_ACL_FILE:-./redis/users-cache.acl}:/usr/local/etc/redis/users.acl:ro
+    tmpfs:
+      - /tmp
+    networks:
+      - internal_app
+    healthcheck:
+      test: ["CMD", "redis-cli", "--user", "health", "--pass", "${REDIS_HEALTH_PASS:-}", "PING"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
     security_opt:
       - no-new-privileges:true
 
@@ -205,3 +245,4 @@ volumes:
   audit_data:
   postgres_data:
   ollama_data:
+  redis_state_data:

@@ -1,0 +1,4 @@
+# Template ACL for redis-state. Replace #<sha256_*> with SHA-256 hex digests during provisioning.
+user default off
+user health on #<sha256_health_pass> -@all +ping
+user aerogrid_state on #<sha256_state_pass> ~ag:llm:* ~ag:rl:* ~ag:epoch:* +@read +@write +@scripting +ping -@dangerous -@admin
