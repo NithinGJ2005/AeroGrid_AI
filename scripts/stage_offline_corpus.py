@@ -153,12 +153,86 @@ def stage_linked_service_runbooks(
         })
 
 
+def stage_hr_qa_json(
+    hr_jsonl_path: Path,
+    out_dir: Path,
+    counts: dict[str, int],
+    manifest_entries: list[dict[str, Any]],
+    group_size: int = 6,
+    max_docs: int = 110,
+) -> None:
+    """Group strova-ai/hr-policies-qa-dataset (MIT, 644 rows) into Markdown HR policy bulletins."""
+    if not hr_jsonl_path.is_file():
+        return
+    rows = [json.loads(line) for line in hr_jsonl_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    partition = "03_hr_people"
+    for idx in range(0, len(rows), group_size):
+        if counts[partition] >= max_docs:
+            break
+        batch = rows[idx : idx + group_size]
+        doc_num = (idx // group_size) + 1
+        sections = [f"# Enterprise HR Policy & Compliance Bulletin {doc_num:03d}\n"]
+        for item in batch:
+            msgs = item.get("messages", []) if isinstance(item, dict) else []
+            q = next((m["content"] for m in msgs if m.get("role") == "user"), "")
+            a = next((m["content"] for m in msgs if m.get("role") == "assistant"), "")
+            if q and a:
+                sections.append(f"## {q.strip()}\n\n{a.strip()}\n")
+        if len(sections) <= 1:
+            continue
+        dest = out_dir / partition / f"hr_policy_bulletin_{doc_num:03d}.md"
+        dest.write_text("\n".join(sections), encoding="utf-8")
+        write_acl_sidecar(dest, ROLE_PARTITIONS[partition], "huggingface:strova-ai/hr-policies-qa-dataset", "MIT")
+        counts[partition] += 1
+        manifest_entries.append({
+            "path": f"{partition}/{dest.name}",
+            "sha256": sha256_file(dest),
+            "source": "strova-ai/hr-policies-qa-dataset",
+            "license": "MIT",
+            "allowed_roles": ROLE_PARTITIONS[partition],
+        })
+
+
+def stage_cuad_contracts(
+    cuad_dir: Path,
+    out_dir: Path,
+    counts: dict[str, int],
+    manifest_entries: list[dict[str, Any]],
+    limit: int = 200,
+) -> None:
+    """Copy pre-downloaded CUAD v1 contracts (CC-BY-4.0) into 04_analyst_legal/."""
+    import shutil
+
+    if not cuad_dir.is_dir():
+        return
+    partition = "04_analyst_legal"
+    files = sorted(p for p in cuad_dir.rglob("*") if p.is_file() and p.suffix.lower() in {".txt", ".pdf"})
+    for src in files:
+        if counts[partition] >= limit:
+            break
+        safe_name = f"cuad__{re.sub(r'[^A-Za-z0-9._-]', '_', src.name)}"
+        dest = out_dir / partition / safe_name
+        shutil.copy2(src, dest)
+        write_acl_sidecar(dest, ROLE_PARTITIONS[partition], "huggingface:theatticusproject/cuad", "CC-BY-4.0")
+        counts[partition] += 1
+        manifest_entries.append({
+            "path": f"{partition}/{safe_name}",
+            "sha256": sha256_file(dest),
+            "source": "theatticusproject/cuad",
+            "license": "CC-BY-4.0",
+            "allowed_roles": ROLE_PARTITIONS[partition],
+        })
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Stage offline 500-1,000+ document enterprise corpus.")
     parser.add_argument("--out", type=Path, default=Path("data/corpus_bundle"))
     parser.add_argument("--tmp", type=Path, default=Path("data/_staging_repos"))
     parser.add_argument("--k8s-limit", type=int, default=350)
     parser.add_argument("--docker-limit", type=int, default=350)
+    parser.add_argument("--hr-jsonl", type=Path, default=None)
+    parser.add_argument("--cuad-dir", type=Path, default=None)
+    parser.add_argument("--cuad-limit", type=int, default=200)
     args = parser.parse_args()
 
     args.out.mkdir(parents=True, exist_ok=True)
@@ -219,6 +293,11 @@ def main() -> None:
         manifest_entries,
         args.docker_limit,
     )
+
+    if args.hr_jsonl is not None:
+        stage_hr_qa_json(args.hr_jsonl, args.out, counts, manifest_entries, max_docs=caps["03_hr_people"])
+    if args.cuad_dir is not None:
+        stage_cuad_contracts(args.cuad_dir, args.out, counts, manifest_entries, limit=args.cuad_limit)
 
     manifest = {
         "total_documents": len(manifest_entries),
