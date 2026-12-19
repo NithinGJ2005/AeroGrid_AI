@@ -1,10 +1,10 @@
-"""Durable SQLite account management, password hashing, and session revocation.
+"""Durable PostgreSQL account management, password hashing, and session revocation.
 
-Implements an air-gapped, zero-external-dependency identity store backed by SQLite
-with WAL mode for multi-worker consistency, PBKDF2-HMAC-SHA256 salted password hashing
-(OWASP-recommended 600,000 iterations), transparent hash parameter migration, durable
-brute-force lockout protections, administrative role provisioning, fine-grained change
-auditing, and durable session revocation tracking.
+Implements a production identity store backed by PostgreSQL 16+ normalized tables
+(users, roles, user_roles, session_revocations, audit_logs), PBKDF2-HMAC-SHA256 salted
+password hashing (OWASP-recommended 600,000 iterations), transparent hash parameter
+migration, durable brute-force lockout protections, administrative role provisioning,
+fine-grained change auditing, and durable session revocation tracking.
 """
 
 from __future__ import annotations
@@ -12,18 +12,20 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-import secrets
-import sqlite3
-import threading
-import time
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
 import os
-from pathlib import Path
 import re
-from typing import Any
+import secrets
+import time
 import urllib.error
 import urllib.request
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from sqlalchemy import Engine, text
+
+from app.db.pool import create_postgres_sync_engine
 
 DEFAULT_ITERATIONS = 600_000
 LOCKOUT_ATTEMPTS = 5
@@ -59,6 +61,8 @@ class UserAccount:
     iterations: int = DEFAULT_ITERATIONS
     token_version: int = 1
     is_demo: bool = False
+    department_code: str | None = None
+    clearance_level: int = 1
     created_at: str = ""
     updated_at: str = ""
 
@@ -69,6 +73,8 @@ class UserAccount:
             "roles": list(self.roles),
             "is_active": self.is_active,
             "is_demo": self.is_demo,
+            "department_code": self.department_code,
+            "clearance_level": self.clearance_level,
         }
 
 
@@ -645,127 +651,154 @@ def verify_change_approval(
     }
 
 
-SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS accounts (
-    username TEXT PRIMARY KEY,
-    full_name TEXT NOT NULL,
-    password_hash TEXT NOT NULL,
-    salt TEXT NOT NULL,
-    roles TEXT NOT NULL,
-    is_active INTEGER NOT NULL DEFAULT 1,
-    failed_login_attempts INTEGER NOT NULL DEFAULT 0,
-    locked_until REAL NOT NULL DEFAULT 0.0,
-    iterations INTEGER NOT NULL DEFAULT 600000,
-    token_version INTEGER NOT NULL DEFAULT 1,
-    is_demo INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS session_revocations (
-    jti TEXT PRIMARY KEY,
-    subject TEXT NOT NULL,
-    revoked_at TEXT NOT NULL,
-    expires_at REAL NOT NULL DEFAULT 0.0
-);
-
-CREATE TABLE IF NOT EXISTS admin_audit_events (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    actor TEXT NOT NULL,
-    action TEXT NOT NULL,
-    target TEXT NOT NULL,
-    details TEXT NOT NULL,
-    timestamp TEXT NOT NULL,
-    outcome TEXT NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_revocations_expires_at ON session_revocations(expires_at);
-CREATE INDEX IF NOT EXISTS idx_admin_audit_actor ON admin_audit_events(actor);
-"""
+def _iso(val: Any) -> str:
+    if isinstance(val, datetime):
+        return val.isoformat()
+    return str(val) if val is not None else ""
 
 
-class SqliteAuthStore:
-    """Thread-safe and multi-worker durable SQLite store for accounts, sessions, and audits."""
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class PostgresAuthStore:
+    """Pooled PostgreSQL 16+ store for users, RBAC roles, sessions, and audit logs.
+
+    Schema must be provisioned via Alembic migrations (`alembic upgrade head`);
+    this class never auto-creates tables on startup.
+    """
 
     def __init__(
         self,
-        db_path: str | Path = "auth.sqlite3",
+        database_url: str | None = None,
+        *,
+        engine: Engine | None = None,
         is_production: bool = False,
         iterations: int = DEFAULT_ITERATIONS,
         demo_accounts: list[dict[str, Any]] | None = None,
+        pool_size: int = 10,
+        max_overflow: int = 20,
     ) -> None:
-        self.db_path = str(db_path)
+        if engine is not None:
+            self._engine = engine
+            self._owns_engine = False
+        elif database_url:
+            self._engine = create_postgres_sync_engine(
+                database_url, pool_size=pool_size, max_overflow=max_overflow
+            )
+            self._owns_engine = True
+        else:
+            raise ValueError("PostgresAuthStore requires a PostgreSQL database_url or engine")
+
         self.is_production = is_production
         self.iterations = iterations
         if demo_accounts is None:
             self.demo_accounts = [] if is_production else get_default_dev_demo_accounts()
         else:
             self.demo_accounts = [] if is_production else list(demo_accounts)
-        self._lock = threading.Lock()
-        self._local = threading.local()
-        self._memory_conn: sqlite3.Connection | None = None
 
-        if self.db_path == ":memory:":
-            self._memory_conn = sqlite3.connect(":memory:", check_same_thread=False)
-            self._memory_conn.row_factory = sqlite3.Row
+    def close(self) -> None:
+        if self._owns_engine:
+            self._engine.dispose()
 
-        self._init_db()
+    def _replace_roles(self, conn: Any, username: str, roles: list[str]) -> None:
+        conn.execute(text("DELETE FROM user_roles WHERE username = :u"), {"u": username})
+        for role in sorted(set(roles)):
+            conn.execute(
+                text(
+                    "INSERT INTO roles (role_name) VALUES (:r) ON CONFLICT (role_name) DO NOTHING"
+                ),
+                {"r": role},
+            )
+            conn.execute(
+                text("INSERT INTO user_roles (username, role_name) VALUES (:u, :r)"),
+                {"u": username, "r": role},
+            )
 
-    def _connect(self) -> sqlite3.Connection:
-        if self._memory_conn is not None:
-            return self._memory_conn
-        conn = sqlite3.connect(self.db_path, timeout=10.0, check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=10000;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
-        return conn
+    def _insert_audit(
+        self,
+        conn: Any,
+        actor: str,
+        action: str,
+        target: str,
+        details: dict[str, Any],
+        outcome: str,
+        ts: datetime | None = None,
+    ) -> None:
+        conn.execute(
+            text(
+                """
+                INSERT INTO audit_logs (actor, action, target, details, outcome, timestamp)
+                VALUES (:actor, :action, :target, CAST(:details AS jsonb), :outcome, :ts)
+                """
+            ),
+            {
+                "actor": actor,
+                "action": action,
+                "target": target,
+                "details": json.dumps(details),
+                "outcome": outcome,
+                "ts": ts or _utc_now(),
+            },
+        )
 
-    def _init_db(self) -> None:
-        with self._lock:
-            conn = self._connect()
-            try:
-                conn.execute("PRAGMA journal_mode=WAL;")
-                with conn:
-                    conn.executescript(SCHEMA_SQL)
-                    # Lightweight schema migration for existing databases
-                    cur = conn.execute("PRAGMA table_info(accounts);")
-                    cols = {row["name"] for row in cur.fetchall()}
-                    if "token_version" not in cols:
-                        conn.execute("ALTER TABLE accounts ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1;")
-                    if "iterations" not in cols:
-                        conn.execute("ALTER TABLE accounts ADD COLUMN iterations INTEGER NOT NULL DEFAULT 600000;")
-                    if "is_demo" not in cols:
-                        conn.execute("ALTER TABLE accounts ADD COLUMN is_demo INTEGER NOT NULL DEFAULT 0;")
-                    if not self.is_production:
-                        self._seed_default_accounts(conn)
-            finally:
-                if self._memory_conn is None:
-                    conn.close()
-
-    def _seed_default_accounts(self, conn: sqlite3.Connection) -> None:
+    def seed_default_accounts(self) -> int:
+        """Explicitly seed dev-only accounts (no-op in production). Called by CLI seeders."""
         if self.is_production or not self.demo_accounts:
-            return
-        now_iso = datetime.now(timezone.utc).isoformat()
-        for item in self.demo_accounts:
-            username = item.get("username")
-            password = item.get("password")
-            full_name = item.get("full_name") or item.get("label", username)
-            roles = item.get("roles", [])
-            if not username or not password:
-                continue
-            cur = conn.execute("SELECT username FROM accounts WHERE username = ?", (username,))
-            if not cur.fetchone():
+            return 0
+        now = _utc_now()
+        seeded = 0
+        with self._engine.begin() as conn:
+            for item in self.demo_accounts:
+                username = (item.get("username") or "").strip().lower()
+                password = item.get("password")
+                full_name = item.get("full_name") or item.get("label", username)
+                roles = list(item.get("roles", []))
+                dept = item.get("department_code")
+                clearance = int(item.get("clearance_level", 1))
+                if not username or not password:
+                    continue
+                exists = conn.execute(
+                    text("SELECT 1 FROM users WHERE username = :u"), {"u": username}
+                ).fetchone()
+                if exists is not None:
+                    continue
                 p_hash, salt, iters = hash_password(password, iterations=self.iterations)
                 conn.execute(
-                    """
-                    INSERT INTO accounts (username, full_name, password_hash, salt, roles, is_active, failed_login_attempts, locked_until, iterations, token_version, is_demo, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, 1, 0, 0.0, ?, 1, 1, ?, ?)
-                    """,
-                    (username, full_name, p_hash, salt, json.dumps(roles), iters, now_iso, now_iso),
+                    text(
+                        """
+                        INSERT INTO users (
+                            username, full_name, department_code, clearance_level,
+                            password_hash, salt, iterations, is_active,
+                            failed_login_attempts, locked_until, token_version, is_demo,
+                            created_at, updated_at
+                        )
+                        VALUES (
+                            :u, :full_name, :dept, :clearance,
+                            :p_hash, :salt, :iters, TRUE,
+                            0, 0.0, 1, TRUE,
+                            :now, :now
+                        )
+                        """
+                    ),
+                    {
+                        "u": username,
+                        "full_name": full_name,
+                        "dept": dept,
+                        "clearance": clearance,
+                        "p_hash": p_hash,
+                        "salt": salt,
+                        "iters": iters,
+                        "now": now,
+                    },
                 )
+                self._replace_roles(conn, username, roles)
+                seeded += 1
+        return seeded
 
-    def _row_to_account(self, row: sqlite3.Row) -> UserAccount:
-        roles = json.loads(row["roles"]) if row["roles"] else []
+    def _row_to_account(self, row: Any) -> UserAccount:
+        raw_roles = row["roles"] if row["roles"] is not None else []
+        roles = [str(r) for r in raw_roles if r]
         return UserAccount(
             username=row["username"],
             full_name=row["full_name"],
@@ -776,156 +809,186 @@ class SqliteAuthStore:
             failed_login_attempts=int(row["failed_login_attempts"]),
             locked_until=float(row["locked_until"]),
             iterations=int(row["iterations"]),
-            token_version=int(row["token_version"]) if "token_version" in row.keys() else 1,
-            is_demo=bool(row["is_demo"]) if "is_demo" in row.keys() else False,
-            created_at=row["created_at"],
-            updated_at=row["updated_at"],
+            token_version=int(row["token_version"]),
+            is_demo=bool(row["is_demo"]),
+            department_code=row["department_code"],
+            clearance_level=int(row["clearance_level"]),
+            created_at=_iso(row["created_at"]),
+            updated_at=_iso(row["updated_at"]),
         )
 
     def authenticate(self, username: str, password: str) -> UserAccount | None:
-        """Authenticate user credentials with durable lockout protection and parameter migration."""
+        """Authenticate user credentials with row-locked lockout tracking and hash migration."""
         key = username.strip().lower()
-        now = time.time()
+        now_ts = time.time()
+        now_dt = _utc_now()
 
-        with self._lock:
-            conn = self._connect()
-            try:
-                with conn:
-                    cur = conn.execute("SELECT * FROM accounts WHERE username = ?", (key,))
-                    row = cur.fetchone()
-                    if not row:
-                        return None
-                    # Account metadata check: In production mode, demo accounts (is_demo=1) are rejected
-                    if self.is_production and bool(row["is_demo"] if "is_demo" in row.keys() else 0):
-                        return None
-                    account = self._row_to_account(row)
-                    if not account.is_active:
-                        return None
-                    if account.locked_until > now:
-                        return None  # Account temporarily locked out
+        with self._engine.begin() as conn:
+            row = conn.execute(
+                text(
+                    """
+                    SELECT
+                        u.username, u.full_name, u.department_code, u.clearance_level,
+                        u.password_hash, u.salt, u.iterations, u.is_active,
+                        u.failed_login_attempts, u.locked_until, u.token_version,
+                        u.is_demo, u.created_at, u.updated_at,
+                        COALESCE(
+                            ARRAY_AGG(ur.role_name ORDER BY ur.role_name)
+                                FILTER (WHERE ur.role_name IS NOT NULL),
+                            ARRAY[]::text[]
+                        ) AS roles
+                    FROM users u
+                    LEFT JOIN user_roles ur ON ur.username = u.username
+                    WHERE u.username = :u
+                    GROUP BY u.username
+                    FOR UPDATE OF u
+                    """
+                ),
+                {"u": key},
+            ).mappings().fetchone()
+            if row is None:
+                return None
+            if self.is_production and bool(row["is_demo"]):
+                return None
+            account = self._row_to_account(row)
+            if not account.is_active:
+                return None
+            if account.locked_until > now_ts:
+                return None
 
-                    # Verify candidate password with stored iterations
-                    is_valid = verify_password(
-                        password, account.password_hash, account.salt, account.iterations
-                    )
-                    if not is_valid:
-                        new_attempts = account.failed_login_attempts + 1
-                        new_locked = (
-                            now + LOCKOUT_DURATION_SECONDS
-                            if new_attempts >= LOCKOUT_ATTEMPTS
-                            else 0.0
-                        )
-                        conn.execute(
-                            "UPDATE accounts SET failed_login_attempts = ?, locked_until = ?, updated_at = ? WHERE username = ?",
-                            (new_attempts, new_locked, datetime.now(timezone.utc).isoformat(), key),
-                        )
-                        return None
+            if not verify_password(password, account.password_hash, account.salt, account.iterations):
+                new_attempts = account.failed_login_attempts + 1
+                new_locked = now_ts + LOCKOUT_DURATION_SECONDS if new_attempts >= LOCKOUT_ATTEMPTS else 0.0
+                conn.execute(
+                    text(
+                        """
+                        UPDATE users
+                        SET failed_login_attempts = :att, locked_until = :lock, updated_at = :now
+                        WHERE username = :u
+                        """
+                    ),
+                    {"att": new_attempts, "lock": new_locked, "now": now_dt, "u": key},
+                )
+                return None
 
-                    # Successful authentication! Check if hash parameter upgrade is needed
-                    new_hash = account.password_hash
-                    new_salt = account.salt
-                    new_iter = account.iterations
-                    if account.iterations < self.iterations:
-                        new_hash, new_salt, new_iter = hash_password(
-                            password, iterations=self.iterations
-                        )
-                        conn.execute(
-                            "INSERT INTO admin_audit_events (actor, action, target, details, timestamp, outcome) VALUES (?, ?, ?, ?, ?, ?)",
-                            (
-                                key,
-                                "password_hash_migrated",
-                                key,
-                                json.dumps(
-                                    {
-                                        "old_iterations": account.iterations,
-                                        "new_iterations": new_iter,
-                                    }
-                                ),
-                                datetime.now(timezone.utc).isoformat(),
-                                "allowed",
-                            ),
-                        )
+            new_hash = account.password_hash
+            new_salt = account.salt
+            new_iter = account.iterations
+            if account.iterations < self.iterations:
+                new_hash, new_salt, new_iter = hash_password(password, iterations=self.iterations)
+                self._insert_audit(
+                    conn,
+                    actor=key,
+                    action="password_hash_migrated",
+                    target=key,
+                    details={"old_iterations": account.iterations, "new_iterations": new_iter},
+                    outcome="allowed",
+                    ts=now_dt,
+                )
 
-                    conn.execute(
-                        "UPDATE accounts SET failed_login_attempts = 0, locked_until = 0.0, password_hash = ?, salt = ?, iterations = ?, updated_at = ? WHERE username = ?",
-                        (new_hash, new_salt, new_iter, datetime.now(timezone.utc).isoformat(), key),
-                    )
-                    account.failed_login_attempts = 0
-                    account.locked_until = 0.0
-                    account.password_hash = new_hash
-                    account.salt = new_salt
-                    account.iterations = new_iter
-                    return account
-            finally:
-                if self._memory_conn is None:
-                    conn.close()
-
-    def _thread_conn(self) -> sqlite3.Connection:
-        """Return a persistent thread-local SQLite connection for low-latency reads."""
-        if self._memory_conn is not None:
-            return self._memory_conn
-        conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
-        if conn is None:
-            conn = self._connect()
-            self._local.conn = conn
-        return conn
+            conn.execute(
+                text(
+                    """
+                    UPDATE users
+                    SET failed_login_attempts = 0, locked_until = 0.0,
+                        password_hash = :ph, salt = :s, iterations = :it, updated_at = :now
+                    WHERE username = :u
+                    """
+                ),
+                {"ph": new_hash, "s": new_salt, "it": new_iter, "now": now_dt, "u": key},
+            )
+            account.failed_login_attempts = 0
+            account.locked_until = 0.0
+            account.password_hash = new_hash
+            account.salt = new_salt
+            account.iterations = new_iter
+            return account
 
     def get_auth_state(self, username: str, jti: str | None = None) -> tuple[bool, UserAccount | None]:
-        """Check session revocation and fetch live account state in a single SQLite round-trip."""
+        """Check session revocation and fetch live account + roles in one PostgreSQL round-trip."""
         key = username.strip().lower()
-        if self._memory_conn is not None:
-            with self._lock:
-                revoked = False
-                if jti:
-                    revoked = (
-                        self._memory_conn.execute(
-                            "SELECT 1 FROM session_revocations WHERE jti = ?", (jti,)
-                        ).fetchone()
-                        is not None
-                    )
-                row = self._memory_conn.execute(
-                    "SELECT * FROM accounts WHERE username = ?", (key,)
-                ).fetchone()
-                return revoked, (self._row_to_account(row) if row else None)
-
-        conn = self._thread_conn()
-        revoked = False
-        if jti:
-            revoked = (
-                conn.execute(
-                    "SELECT 1 FROM session_revocations WHERE jti = ?", (jti,)
-                ).fetchone()
-                is not None
-            )
-        row = conn.execute("SELECT * FROM accounts WHERE username = ?", (key,)).fetchone()
-        return revoked, (self._row_to_account(row) if row else None)
+        clean_jti = jti or ""
+        with self._engine.connect() as conn:
+            row = conn.execute(
+                text(
+                    """
+                    SELECT
+                        (:jti <> '' AND EXISTS (
+                            SELECT 1 FROM session_revocations sr WHERE sr.jti = :jti
+                        )) AS is_revoked,
+                        u.username, u.full_name, u.department_code, u.clearance_level,
+                        u.password_hash, u.salt, u.iterations, u.is_active,
+                        u.failed_login_attempts, u.locked_until, u.token_version,
+                        u.is_demo, u.created_at, u.updated_at,
+                        COALESCE(
+                            ARRAY_AGG(ur.role_name ORDER BY ur.role_name)
+                                FILTER (WHERE ur.role_name IS NOT NULL),
+                            ARRAY[]::text[]
+                        ) AS roles
+                    FROM (SELECT 1) AS _anchor
+                    LEFT JOIN users u ON u.username = :u
+                    LEFT JOIN user_roles ur ON ur.username = u.username
+                    GROUP BY u.username
+                    """
+                ),
+                {"u": key, "jti": clean_jti},
+            ).mappings().fetchone()
+            if row is None:
+                return False, None
+            revoked = bool(row["is_revoked"])
+            if row["username"] is None:
+                return revoked, None
+            return revoked, self._row_to_account(row)
 
     def get_user(self, username: str) -> UserAccount | None:
         key = username.strip().lower()
-        if self._memory_conn is not None:
-            with self._lock:
-                cur = self._memory_conn.execute("SELECT * FROM accounts WHERE username = ?", (key,))
-                row = cur.fetchone()
-                return self._row_to_account(row) if row else None
-        conn = self._connect()
-        try:
-            cur = conn.execute("SELECT * FROM accounts WHERE username = ?", (key,))
-            row = cur.fetchone()
-            return self._row_to_account(row) if row else None
-        finally:
-            conn.close()
+        with self._engine.connect() as conn:
+            row = conn.execute(
+                text(
+                    """
+                    SELECT
+                        u.username, u.full_name, u.department_code, u.clearance_level,
+                        u.password_hash, u.salt, u.iterations, u.is_active,
+                        u.failed_login_attempts, u.locked_until, u.token_version,
+                        u.is_demo, u.created_at, u.updated_at,
+                        COALESCE(
+                            ARRAY_AGG(ur.role_name ORDER BY ur.role_name)
+                                FILTER (WHERE ur.role_name IS NOT NULL),
+                            ARRAY[]::text[]
+                        ) AS roles
+                    FROM users u
+                    LEFT JOIN user_roles ur ON ur.username = u.username
+                    WHERE u.username = :u
+                    GROUP BY u.username
+                    """
+                ),
+                {"u": key},
+            ).mappings().fetchone()
+            return self._row_to_account(row) if row is not None else None
 
     def list_users(self) -> list[dict[str, object]]:
-        if self._memory_conn is not None:
-            with self._lock:
-                cur = self._memory_conn.execute("SELECT * FROM accounts ORDER BY username")
-                return [self._row_to_account(row).to_dict() for row in cur.fetchall()]
-        conn = self._connect()
-        try:
-            cur = conn.execute("SELECT * FROM accounts ORDER BY username")
-            return [self._row_to_account(row).to_dict() for row in cur.fetchall()]
-        finally:
-            conn.close()
+        with self._engine.connect() as conn:
+            rows = conn.execute(
+                text(
+                    """
+                    SELECT
+                        u.username, u.full_name, u.department_code, u.clearance_level,
+                        u.password_hash, u.salt, u.iterations, u.is_active,
+                        u.failed_login_attempts, u.locked_until, u.token_version,
+                        u.is_demo, u.created_at, u.updated_at,
+                        COALESCE(
+                            ARRAY_AGG(ur.role_name ORDER BY ur.role_name)
+                                FILTER (WHERE ur.role_name IS NOT NULL),
+                            ARRAY[]::text[]
+                        ) AS roles
+                    FROM users u
+                    LEFT JOIN user_roles ur ON ur.username = u.username
+                    GROUP BY u.username
+                    ORDER BY u.username ASC
+                    """
+                )
+            ).mappings().fetchall()
+            return [self._row_to_account(r).to_dict() for r in rows]
 
     def create_user(
         self,
@@ -934,8 +997,10 @@ class SqliteAuthStore:
         full_name: str,
         roles: list[str],
         actor: str = "admin",
+        department_code: str | None = None,
+        clearance_level: int = 1,
     ) -> UserAccount:
-        """Administratively provision a new employee account with audit recording."""
+        """Administratively provision a new employee account with atomic audit logging."""
         key = username.strip().lower()
         if not password or len(password) < 8:
             self.record_admin_audit(
@@ -947,57 +1012,82 @@ class SqliteAuthStore:
             )
             raise ValueError("Password must be at least 8 characters long")
         p_hash, salt, iters = hash_password(password, iterations=self.iterations)
-        now_iso = datetime.now(timezone.utc).isoformat()
-        with self._lock:
-            conn = self._connect()
-            try:
-                cur = conn.execute("SELECT username FROM accounts WHERE username = ?", (key,))
-                if cur.fetchone():
-                    with conn:
-                        conn.execute(
-                            "INSERT INTO admin_audit_events (actor, action, target, details, timestamp, outcome) VALUES (?, ?, ?, ?, ?, ?)",
-                            (actor, "user_created", key, json.dumps({"roles": roles, "error": f"User '{username}' already exists"}), now_iso, "denied"),
-                        )
-                    raise ValueError(f"User '{username}' already exists")
-                with conn:
-                    conn.execute(
+        now = _utc_now()
+        duplicate = False
+        with self._engine.begin() as conn:
+            exists = conn.execute(
+                text("SELECT 1 FROM users WHERE username = :u"), {"u": key}
+            ).fetchone()
+            if exists is not None:
+                self._insert_audit(
+                    conn,
+                    actor=actor,
+                    action="user_created",
+                    target=key,
+                    details={"roles": roles, "error": f"User '{username}' already exists"},
+                    outcome="denied",
+                    ts=now,
+                )
+                duplicate = True
+            else:
+                conn.execute(
+                    text(
                         """
-                        INSERT INTO accounts (username, full_name, password_hash, salt, roles, is_active, failed_login_attempts, locked_until, iterations, token_version, is_demo, created_at, updated_at)
-                        VALUES (?, ?, ?, ?, ?, 1, 0, 0.0, ?, 1, 0, ?, ?)
-                        """,
-                        (key, full_name.strip(), p_hash, salt, json.dumps(list(roles)), iters, now_iso, now_iso),
-                    )
-                    user_details: dict[str, Any] = {"roles": roles, "full_name": full_name}
-                    if "host_operator:" in actor:
-                        for part in actor.split("|"):
-                            if ":" in part:
-                                k, v = part.split(":", 1)
-                                if k == "host_operator":
-                                    user_details["operator"] = v
-                                elif k == "ticket":
-                                    user_details["ticket"] = v
-                                elif k == "approval":
-                                    user_details["approval_ref"] = v
-                    conn.execute(
-                        "INSERT INTO admin_audit_events (actor, action, target, details, timestamp, outcome) VALUES (?, ?, ?, ?, ?, ?)",
-                        (actor, "user_created", key, json.dumps(user_details), now_iso, "allowed"),
-                    )
-                    return UserAccount(
-                        username=key,
-                        full_name=full_name.strip(),
-                        password_hash=p_hash,
-                        salt=salt,
-                        roles=list(roles),
-                        is_active=True,
-                        iterations=iters,
-                        token_version=1,
-                        is_demo=False,
-                        created_at=now_iso,
-                        updated_at=now_iso,
-                    )
-            finally:
-                if self._memory_conn is None:
-                    conn.close()
+                        INSERT INTO users (
+                            username, full_name, department_code, clearance_level,
+                            password_hash, salt, iterations, is_active,
+                            failed_login_attempts, locked_until, token_version, is_demo,
+                            created_at, updated_at
+                        )
+                        VALUES (
+                            :u, :full_name, :dept, :clearance,
+                            :p_hash, :salt, :iters, TRUE,
+                            0, 0.0, 1, FALSE,
+                            :now, :now
+                        )
+                        """
+                    ),
+                    {
+                        "u": key,
+                        "full_name": full_name.strip(),
+                        "dept": department_code,
+                        "clearance": clearance_level,
+                        "p_hash": p_hash,
+                        "salt": salt,
+                        "iters": iters,
+                        "now": now,
+                    },
+                )
+                self._replace_roles(conn, key, list(roles))
+                user_details: dict[str, Any] = {"roles": list(roles), "full_name": full_name}
+                if "host_operator:" in actor:
+                    for part in actor.split("|"):
+                        if ":" in part:
+                            k, v = part.split(":", 1)
+                            if k == "host_operator":
+                                user_details["operator"] = v
+                            elif k == "ticket":
+                                user_details["ticket"] = v
+                            elif k == "approval":
+                                user_details["approval_ref"] = v
+                self._insert_audit(conn, actor, "user_created", key, user_details, "allowed", now)
+        if duplicate:
+            raise ValueError(f"User '{username}' already exists")
+        return UserAccount(
+            username=key,
+            full_name=full_name.strip(),
+            password_hash=p_hash,
+            salt=salt,
+            roles=list(roles),
+            is_active=True,
+            iterations=iters,
+            token_version=1,
+            is_demo=False,
+            department_code=department_code,
+            clearance_level=clearance_level,
+            created_at=now.isoformat(),
+            updated_at=now.isoformat(),
+        )
 
     def provision_privileged_admin(
         self,
@@ -1017,20 +1107,7 @@ class SqliteAuthStore:
         config_path: str | Path | None = None,
         is_production: bool | None = None,
     ) -> UserAccount:
-        """Administratively provision a privileged administrator with verified approval and audit attribution.
-
-        Invariants enforced:
-        1. Clean account identifiers: Ticket and approval references are stored strictly as structured
-           audit metadata in admin_audit_events; account identifiers (username and full_name) are NOT altered
-           to encode approval evidence.
-        2. Audit storage failure fail-closed invariant: User creation and audit event recording execute
-           within a single atomic database transaction. Any audit storage failure rolls back account creation,
-           ensuring an audit storage failure cannot silently permit privileged account creation.
-        3. Sensitive credential exclusion: Plaintext passwords, password hashes, salts, and tokens are
-           never recorded in audit logs.
-        4. Structured audit metadata linking: The approved ticket, target_system, approval reference,
-           operator, and independent approver are linked in structured audit metadata.
-        """
+        """Provision a privileged admin atomically; audit insert failure rolls back user creation."""
         target_account = username.strip().lower() if username else "unknown"
         clean_full_name = full_name.strip() if full_name and full_name.strip() else "Staging Administrator"
         op_label = operator.strip() if operator and operator.strip() else "unverified"
@@ -1097,8 +1174,7 @@ class SqliteAuthStore:
         actor_label = f"host_operator:{operator}|approver:{resolved_approver}|ticket:{ticket}|approval:{verified_approval_ref}"
 
         p_hash, salt, iters = hash_password(password, iterations=self.iterations)
-        now_iso = datetime.now(timezone.utc).isoformat()
-
+        now = _utc_now()
         audit_details: dict[str, Any] = {
             "roles": ["admin"],
             "ticket": ticket,
@@ -1110,190 +1186,175 @@ class SqliteAuthStore:
             "status": verification["status"],
         }
 
-        with self._lock:
-            conn = self._connect()
-            try:
-                cur = conn.execute("SELECT username FROM accounts WHERE username = ?", (target_account,))
-                if cur.fetchone():
-                    err_msg = f"User '{target_account}' already exists"
-                    with conn:
-                        conn.execute(
-                            "INSERT INTO admin_audit_events (actor, action, target, details, timestamp, outcome) VALUES (?, ?, ?, ?, ?, ?)",
-                            (actor_label, "privileged_admin_provision", target_account, json.dumps({
-                                "error": err_msg,
-                                "ticket": ticket,
-                                "target_system": verification.get("target_system", "intranet-assistant"),
-                                "approval_ref": verified_approval_ref,
-                                "operator": operator,
-                                "independent_approver": resolved_approver,
-                                "role": "admin",
-                            }), now_iso, "denied"),
-                        )
-                    raise ValueError(err_msg)
-
-                # Atomic execution: account insertion AND audit event recording execute in a single transaction
-                with conn:
-                    conn.execute(
-                        """
-                        INSERT INTO accounts (username, full_name, password_hash, salt, roles, is_active, failed_login_attempts, locked_until, iterations, token_version, is_demo, created_at, updated_at)
-                        VALUES (?, ?, ?, ?, ?, 1, 0, 0.0, ?, 1, 0, ?, ?)
-                        """,
-                        (target_account, clean_full_name, p_hash, salt, json.dumps(["admin"]), iters, now_iso, now_iso),
-                    )
-                    conn.execute(
-                        "INSERT INTO admin_audit_events (actor, action, target, details, timestamp, outcome) VALUES (?, ?, ?, ?, ?, ?)",
-                        (actor_label, "privileged_admin_provision", target_account, json.dumps(audit_details), now_iso, "allowed"),
-                    )
-
-                return UserAccount(
-                    username=target_account,
-                    full_name=clean_full_name,
-                    password_hash=p_hash,
-                    salt=salt,
-                    roles=["admin"],
-                    is_active=True,
-                    iterations=iters,
-                    token_version=1,
-                    is_demo=False,
-                    created_at=now_iso,
-                    updated_at=now_iso,
+        duplicate_msg: str | None = None
+        with self._engine.begin() as conn:
+            exists = conn.execute(
+                text("SELECT 1 FROM users WHERE username = :u"), {"u": target_account}
+            ).fetchone()
+            if exists is not None:
+                err_msg = f"User '{target_account}' already exists"
+                self._insert_audit(
+                    conn,
+                    actor=actor_label,
+                    action="privileged_admin_provision",
+                    target=target_account,
+                    details={
+                        "error": err_msg,
+                        "ticket": ticket,
+                        "target_system": verification.get("target_system", "intranet-assistant"),
+                        "approval_ref": verified_approval_ref,
+                        "operator": operator,
+                        "independent_approver": resolved_approver,
+                        "role": "admin",
+                    },
+                    outcome="denied",
+                    ts=now,
                 )
-            except Exception as e:
-                # If transaction failed (e.g. audit failure, DB write error), transaction rolled back; user is NOT created
-                raise
-            finally:
-                if self._memory_conn is None:
-                    conn.close()
+                duplicate_msg = err_msg
+            else:
+                # Single ACID transaction: user creation + role grant + audit insert.
+                # Any audit error rolls back user creation automatically.
+                conn.execute(
+                    text(
+                        """
+                        INSERT INTO users (
+                            username, full_name, department_code, clearance_level,
+                            password_hash, salt, iterations, is_active,
+                            failed_login_attempts, locked_until, token_version, is_demo,
+                            created_at, updated_at
+                        )
+                        VALUES (
+                            :u, :full_name, 'SEC', 4,
+                            :p_hash, :salt, :iters, TRUE,
+                            0, 0.0, 1, FALSE,
+                            :now, :now
+                        )
+                        """
+                    ),
+                    {
+                        "u": target_account,
+                        "full_name": clean_full_name,
+                        "p_hash": p_hash,
+                        "salt": salt,
+                        "iters": iters,
+                        "now": now,
+                    },
+                )
+                self._replace_roles(conn, target_account, ["admin"])
+                self._insert_audit(
+                    conn, actor_label, "privileged_admin_provision", target_account, audit_details, "allowed", now
+                )
+        if duplicate_msg is not None:
+            raise ValueError(duplicate_msg)
+
+        return UserAccount(
+            username=target_account,
+            full_name=clean_full_name,
+            password_hash=p_hash,
+            salt=salt,
+            roles=["admin"],
+            is_active=True,
+            iterations=iters,
+            token_version=1,
+            is_demo=False,
+            department_code="SEC",
+            clearance_level=4,
+            created_at=now.isoformat(),
+            updated_at=now.isoformat(),
+        )
 
     def update_roles(self, username: str, roles: list[str], actor: str = "admin") -> bool:
-        """Administratively update user roles; immediately effective on subsequent requests."""
         key = username.strip().lower()
-        now_iso = datetime.now(timezone.utc).isoformat()
-        with self._lock:
-            conn = self._connect()
-            try:
-                with conn:
-                    cur = conn.execute("SELECT username FROM accounts WHERE username = ?", (key,))
-                    if not cur.fetchone():
-                        return False
-                    conn.execute(
-                        "UPDATE accounts SET roles = ?, updated_at = ? WHERE username = ?",
-                        (json.dumps(list(roles)), now_iso, key),
-                    )
-                    conn.execute(
-                        "INSERT INTO admin_audit_events (actor, action, target, details, timestamp, outcome) VALUES (?, ?, ?, ?, ?, ?)",
-                        (actor, "role_updated", key, json.dumps({"roles": roles}), now_iso, "allowed"),
-                    )
-                    return True
-            finally:
-                if self._memory_conn is None:
-                    conn.close()
+        now = _utc_now()
+        with self._engine.begin() as conn:
+            exists = conn.execute(text("SELECT 1 FROM users WHERE username = :u"), {"u": key}).fetchone()
+            if exists is None:
+                return False
+            self._replace_roles(conn, key, list(roles))
+            conn.execute(
+                text("UPDATE users SET updated_at = :now WHERE username = :u"), {"now": now, "u": key}
+            )
+            self._insert_audit(conn, actor, "role_updated", key, {"roles": list(roles)}, "allowed", now)
+            return True
 
     def set_active_status(self, username: str, is_active: bool, actor: str = "admin") -> bool:
-        """Administratively activate or deactivate an account (immediate revocation)."""
         key = username.strip().lower()
-        now_iso = datetime.now(timezone.utc).isoformat()
-        with self._lock:
-            conn = self._connect()
-            try:
-                with conn:
-                    cur = conn.execute("SELECT username FROM accounts WHERE username = ?", (key,))
-                    if not cur.fetchone():
-                        return False
-                    conn.execute(
-                        "UPDATE accounts SET is_active = ?, updated_at = ? WHERE username = ?",
-                        (1 if is_active else 0, now_iso, key),
-                    )
-                    conn.execute(
-                        "INSERT INTO admin_audit_events (actor, action, target, details, timestamp, outcome) VALUES (?, ?, ?, ?, ?, ?)",
-                        (actor, "status_changed", key, json.dumps({"is_active": is_active}), now_iso, "allowed"),
-                    )
-                    return True
-            finally:
-                if self._memory_conn is None:
-                    conn.close()
+        now = _utc_now()
+        with self._engine.begin() as conn:
+            res = conn.execute(
+                text("UPDATE users SET is_active = :active, updated_at = :now WHERE username = :u"),
+                {"active": bool(is_active), "now": now, "u": key},
+            )
+            if not res.rowcount:
+                return False
+            self._insert_audit(
+                conn, actor, "status_changed", key, {"is_active": bool(is_active)}, "allowed", now
+            )
+            return True
 
     def reset_password(self, username: str, new_password: str, actor: str = "admin") -> bool:
-        """Administratively reset password, reset lockout, and invalidate existing sessions."""
         key = username.strip().lower()
         if len(new_password) < 8:
             raise ValueError("Password must be at least 8 characters long")
         p_hash, salt, iters = hash_password(new_password, iterations=self.iterations)
-        now_iso = datetime.now(timezone.utc).isoformat()
-        now_ts = time.time()
-        with self._lock:
-            conn = self._connect()
-            try:
-                with conn:
-                    cur = conn.execute("SELECT username FROM accounts WHERE username = ?", (key,))
-                    if not cur.fetchone():
-                        return False
-                    conn.execute(
-                        "UPDATE accounts SET password_hash = ?, salt = ?, iterations = ?, failed_login_attempts = 0, locked_until = 0.0, token_version = token_version + 1, updated_at = ? WHERE username = ?",
-                        (p_hash, salt, iters, now_iso, key),
-                    )
-                    conn.execute(
-                        "INSERT INTO admin_audit_events (actor, action, target, details, timestamp, outcome) VALUES (?, ?, ?, ?, ?, ?)",
-                        (actor, "password_reset", key, json.dumps({"reason": "admin_reset"}), now_iso, "allowed"),
-                    )
-                    return True
-            finally:
-                if self._memory_conn is None:
-                    conn.close()
+        now = _utc_now()
+        with self._engine.begin() as conn:
+            res = conn.execute(
+                text(
+                    """
+                    UPDATE users
+                    SET password_hash = :ph, salt = :s, iterations = :it,
+                        failed_login_attempts = 0, locked_until = 0.0,
+                        token_version = token_version + 1, updated_at = :now
+                    WHERE username = :u
+                    """
+                ),
+                {"ph": p_hash, "s": salt, "it": iters, "now": now, "u": key},
+            )
+            if not res.rowcount:
+                return False
+            self._insert_audit(
+                conn, actor, "password_reset", key, {"reason": "admin_reset"}, "allowed", now
+            )
+            return True
 
     def revoke(self, jti: str, subject: str = "", expires_at: float = 0.0) -> None:
-        """Persist a revoked session ID (jti) in SQLite."""
-        now_iso = datetime.now(timezone.utc).isoformat()
-        with self._lock:
-            conn = self._connect()
-            try:
-                with conn:
-                    conn.execute(
-                        "INSERT OR REPLACE INTO session_revocations (jti, subject, revoked_at, expires_at) VALUES (?, ?, ?, ?)",
-                        (jti, subject, now_iso, expires_at),
-                    )
-            finally:
-                if self._memory_conn is None:
-                    conn.close()
+        now = _utc_now()
+        with self._engine.begin() as conn:
+            conn.execute(
+                text(
+                    """
+                    INSERT INTO session_revocations (jti, subject, revoked_at, expires_at)
+                    VALUES (:jti, :sub, :now, :exp)
+                    ON CONFLICT (jti) DO UPDATE
+                        SET subject = EXCLUDED.subject,
+                            revoked_at = EXCLUDED.revoked_at,
+                            expires_at = EXCLUDED.expires_at
+                    """
+                ),
+                {"jti": jti, "sub": subject, "now": now, "exp": float(expires_at)},
+            )
 
     def is_revoked(self, jti: str, subject: str = "") -> bool:
-        """Check whether a session token is revoked."""
-        if self._memory_conn is not None:
-            with self._lock:
-                cur = self._memory_conn.execute("SELECT 1 FROM session_revocations WHERE jti = ?", (jti,))
-                return cur.fetchone() is not None
-        conn = self._connect()
-        try:
-            cur = conn.execute("SELECT 1 FROM session_revocations WHERE jti = ?", (jti,))
-            return cur.fetchone() is not None
-        finally:
-            conn.close()
+        del subject
+        with self._engine.connect() as conn:
+            row = conn.execute(
+                text("SELECT 1 FROM session_revocations WHERE jti = :jti"), {"jti": jti}
+            ).fetchone()
+            return row is not None
 
     def prune_expired(self) -> int:
-        """Prune expired session revocations whose JWT expiration time has passed."""
-        now = time.time()
-        with self._lock:
-            conn = self._connect()
-            try:
-                with conn:
-                    cur = conn.execute(
-                        "DELETE FROM session_revocations WHERE expires_at > 0 AND expires_at < ?",
-                        (now,),
-                    )
-                    return cur.rowcount
-            finally:
-                if self._memory_conn is None:
-                    conn.close()
+        now_ts = time.time()
+        with self._engine.begin() as conn:
+            res = conn.execute(
+                text("DELETE FROM session_revocations WHERE expires_at > 0 AND expires_at < :now"),
+                {"now": now_ts},
+            )
+            return int(res.rowcount or 0)
 
     def clear(self) -> None:
-        with self._lock:
-            conn = self._connect()
-            try:
-                with conn:
-                    conn.execute("DELETE FROM session_revocations")
-            finally:
-                if self._memory_conn is None:
-                    conn.close()
+        with self._engine.begin() as conn:
+            conn.execute(text("DELETE FROM session_revocations"))
 
     def record_admin_audit(
         self,
@@ -1303,90 +1364,51 @@ class SqliteAuthStore:
         details: dict[str, object] | None = None,
         outcome: str = "allowed",
     ) -> None:
-        now_iso = datetime.now(timezone.utc).isoformat()
-        with self._lock:
-            conn = self._connect()
-            try:
-                with conn:
-                    conn.execute(
-                        "INSERT INTO admin_audit_events (actor, action, target, details, timestamp, outcome) VALUES (?, ?, ?, ?, ?, ?)",
-                        (actor, action, target, json.dumps(details or {}), now_iso, outcome),
-                    )
-            finally:
-                if self._memory_conn is None:
-                    conn.close()
+        with self._engine.begin() as conn:
+            self._insert_audit(conn, actor, action, target, dict(details or {}), outcome)
 
     def list_admin_audit_events(self, limit: int = 50) -> list[dict[str, object]]:
-        with self._lock:
-            conn = self._connect()
-            try:
-                cur = conn.execute(
-                    "SELECT id, actor, action, target, details, timestamp, outcome FROM admin_audit_events ORDER BY id DESC LIMIT ?",
-                    (limit,),
-                )
-                events = []
-                for row in cur.fetchall():
+        bounded = max(1, min(int(limit), 500))
+        with self._engine.connect() as conn:
+            rows = conn.execute(
+                text(
+                    """
+                    SELECT id, actor, action, target, details, timestamp, outcome
+                    FROM audit_logs
+                    ORDER BY id DESC
+                    LIMIT :lim
+                    """
+                ),
+                {"lim": bounded},
+            ).mappings().fetchall()
+            events: list[dict[str, object]] = []
+            for row in rows:
+                det = row["details"]
+                if isinstance(det, str):
                     try:
-                        det = json.loads(row["details"])
+                        det = json.loads(det)
                     except Exception:
                         det = {}
-                    events.append(
-                        {
-                            "id": row["id"],
-                            "actor": row["actor"],
-                            "action": row["action"],
-                            "target": row["target"],
-                            "details": det,
-                            "timestamp": row["timestamp"],
-                            "outcome": row["outcome"],
-                        }
-                    )
-                return events
-            finally:
-                if self._memory_conn is None:
-                    conn.close()
-
-    def backup(self, destination_path: str | Path) -> None:
-        """Online hot backup of the SQLite database without interrupting active readers/writers."""
-        dest_path = str(destination_path)
-        with self._lock:
-            src = self._connect()
-            try:
-                dest = sqlite3.connect(dest_path)
-                try:
-                    src.backup(dest)
-                finally:
-                    dest.close()
-            finally:
-                if self._memory_conn is None:
-                    src.close()
+                events.append(
+                    {
+                        "id": int(row["id"]),
+                        "actor": row["actor"],
+                        "action": row["action"],
+                        "target": row["target"],
+                        "details": det if isinstance(det, dict) else {},
+                        "timestamp": _iso(row["timestamp"]),
+                        "outcome": row["outcome"],
+                    }
+                )
+            return events
 
 
-# Backward-compatible aliases and wrappers
-class AccountStore(SqliteAuthStore):
-    """Durable SQLite account store matching the AccountStore interface."""
-
-    def __init__(
-        self,
-        db_path: str | Path = ":memory:",
-        is_production: bool = False,
-        iterations: int = DEFAULT_ITERATIONS,
-        demo_accounts: list[dict[str, Any]] | None = None,
-    ) -> None:
-        super().__init__(db_path=db_path, is_production=is_production, iterations=iterations, demo_accounts=demo_accounts)
+class AccountStore(PostgresAuthStore):
+    """PostgreSQL account store alias preserving the AccountStore interface."""
 
 
-class SessionRevocationStore(SqliteAuthStore):
-    """Durable SQLite session revocation store matching the SessionRevocationStore interface."""
-
-    def __init__(
-        self,
-        db_path: str | Path = ":memory:",
-        is_production: bool = False,
-        iterations: int = DEFAULT_ITERATIONS,
-        demo_accounts: list[dict[str, Any]] | None = None,
-    ) -> None:
-        super().__init__(db_path=db_path, is_production=is_production, iterations=iterations, demo_accounts=demo_accounts)
+class SessionRevocationStore(PostgresAuthStore):
+    """PostgreSQL session revocation store alias preserving the SessionRevocationStore interface."""
 
 
 __all__ = [
@@ -1402,7 +1424,7 @@ __all__ = [
     "validate_approval_reference_format",
     "resolve_trusted_operator_identity",
     "verify_change_approval",
-    "SqliteAuthStore",
+    "PostgresAuthStore",
     "AccountStore",
     "SessionRevocationStore",
 ]

@@ -1,15 +1,18 @@
-"""Shared cross-process LLM admission controllers (SQLite WAL and Redis Lua leases)."""
+"""Shared cross-process LLM admission controllers (PostgreSQL advisory lock and Redis Lua leases)."""
 
 from __future__ import annotations
 
 import asyncio
-import sqlite3
 import time
 import uuid
-from pathlib import Path
 from typing import Any, Protocol
 
+from sqlalchemy import Engine, text
+
+from app.db.pool import create_postgres_sync_engine
 from app.llm.service import InferenceMetrics, InferenceOverloaded
+
+_ADMISSION_LOCK_KEY = 724_910_234
 
 
 class AdmissionController(Protocol):
@@ -19,271 +22,191 @@ class AdmissionController(Protocol):
     def snapshot(self) -> InferenceMetrics: ...
 
 
-class SharedSqliteAdmission:
-    """Cross-process bounded admission using SQLite WAL transactions and expiring leases.
+class PostgresAdmission:
+    """Cross-process bounded admission using PostgreSQL transaction advisory locks and expiring leases.
 
-    Enables multiple FastAPI/Uvicorn worker processes on a single host to share a strict
-    global GPU concurrency budget without needing an external broker container.
+    Enables multiple FastAPI/Uvicorn worker processes (or container replicas) to share a strict
+    global GPU concurrency budget via ACID PostgreSQL transactions without external brokers.
     """
 
     def __init__(
         self,
-        db_path: Path | str,
+        database_url: str | None = None,
+        *,
+        engine: Engine | None = None,
         max_in_flight: int,
         max_queue_depth: int,
         max_wait_seconds: int,
         lease_ttl_seconds: int = 90,
         poll_interval_seconds: float = 0.025,
     ) -> None:
-        self._db_path_str = str(db_path)
-        self._is_memory = self._db_path_str == ":memory:"
-        if not self._is_memory:
-            Path(self._db_path_str).parent.mkdir(parents=True, exist_ok=True)
+        if engine is not None:
+            self._engine = engine
+            self._owns_engine = False
+        elif database_url:
+            self._engine = create_postgres_sync_engine(database_url, pool_size=4, max_overflow=8)
+            self._owns_engine = True
+        else:
+            raise ValueError("PostgresAdmission requires a PostgreSQL database_url or engine")
         self._max_in_flight = max_in_flight
         self._max_queue_depth = max_queue_depth
         self._max_wait_seconds = max_wait_seconds
         self._lease_ttl_seconds = lease_ttl_seconds
         self._poll_interval = poll_interval_seconds
-        self._memory_conn = (
-            sqlite3.connect(":memory:", check_same_thread=False) if self._is_memory else None
-        )
-        self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
-        if self._memory_conn is not None:
-            return self._memory_conn
-        conn = sqlite3.connect(self._db_path_str, timeout=5.0, isolation_level=None, check_same_thread=False)
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA busy_timeout=5000;")
-        return conn
+    def close(self) -> None:
+        if self._owns_engine:
+            self._engine.dispose()
 
-    def _close_if_needed(self, conn: sqlite3.Connection) -> None:
-        if self._memory_conn is None:
-            conn.close()
-
-    def _init_schema(self) -> None:
-        conn = self._connect()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS llm_leases (
-                    lease_id TEXT PRIMARY KEY,
-                    expires_at REAL NOT NULL
-                )
-                """
-            )
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS llm_queue (
-                    ticket_id TEXT PRIMARY KEY,
-                    created_at REAL NOT NULL,
-                    expires_at REAL NOT NULL
-                )
-                """
-            )
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS llm_metrics (
-                    id INTEGER PRIMARY KEY CHECK (id = 1),
-                    accepted INTEGER NOT NULL DEFAULT 0,
-                    rejected INTEGER NOT NULL DEFAULT 0,
-                    failed INTEGER NOT NULL DEFAULT 0,
-                    completed INTEGER NOT NULL DEFAULT 0,
-                    total_latency_seconds REAL NOT NULL DEFAULT 0.0
-                )
-                """
-            )
-            conn.execute("INSERT OR IGNORE INTO llm_metrics (id) VALUES (1)")
-            conn.execute("COMMIT")
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
-        finally:
-            self._close_if_needed(conn)
-
-    def _purge_expired(self, conn: sqlite3.Connection, now: float) -> None:
-        conn.execute("DELETE FROM llm_leases WHERE expires_at <= ?", (now,))
-        conn.execute("DELETE FROM llm_queue WHERE expires_at <= ?", (now,))
+    def _lock_and_purge(self, conn: Any, now: float) -> None:
+        conn.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": _ADMISSION_LOCK_KEY})
+        conn.execute(text("DELETE FROM llm_leases WHERE expires_at <= :now"), {"now": now})
+        conn.execute(text("DELETE FROM llm_queue WHERE expires_at <= :now"), {"now": now})
 
     def _try_claim_immediate(self, lease_id: str) -> bool:
-        now = time.monotonic()
-        conn = self._connect()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            self._purge_expired(conn, now)
-            active = conn.execute("SELECT COUNT(*) FROM llm_leases").fetchone()[0]
-            queued = conn.execute("SELECT COUNT(*) FROM llm_queue").fetchone()[0]
+        now = time.time()
+        with self._engine.begin() as conn:
+            self._lock_and_purge(conn, now)
+            active = int(conn.execute(text("SELECT COUNT(*) FROM llm_leases")).scalar_one())
+            queued = int(conn.execute(text("SELECT COUNT(*) FROM llm_queue")).scalar_one())
             if active < self._max_in_flight and queued == 0:
                 conn.execute(
-                    "INSERT INTO llm_leases (lease_id, expires_at) VALUES (?, ?)",
-                    (lease_id, now + self._lease_ttl_seconds),
+                    text("INSERT INTO llm_leases (lease_id, expires_at) VALUES (:id, :exp)"),
+                    {"id": lease_id, "exp": now + self._lease_ttl_seconds},
                 )
-                conn.execute("UPDATE llm_metrics SET accepted = accepted + 1 WHERE id = 1")
-                conn.execute("COMMIT")
+                conn.execute(text("UPDATE llm_metrics SET accepted = accepted + 1 WHERE id = 1"))
                 return True
-            conn.execute("ROLLBACK")
             return False
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
-        finally:
-            self._close_if_needed(conn)
 
     def _enqueue(self, ticket_id: str, deadline: float) -> None:
-        now = time.monotonic()
-        conn = self._connect()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            self._purge_expired(conn, now)
-            queued = conn.execute("SELECT COUNT(*) FROM llm_queue").fetchone()[0]
+        now = time.time()
+        with self._engine.begin() as conn:
+            self._lock_and_purge(conn, now)
+            queued = int(conn.execute(text("SELECT COUNT(*) FROM llm_queue")).scalar_one())
             if queued >= self._max_queue_depth:
-                conn.execute("UPDATE llm_metrics SET rejected = rejected + 1 WHERE id = 1")
-                conn.execute("COMMIT")
+                conn.execute(text("UPDATE llm_metrics SET rejected = rejected + 1 WHERE id = 1"))
                 raise InferenceOverloaded("Inference queue is full")
             conn.execute(
-                "INSERT INTO llm_queue (ticket_id, created_at, expires_at) VALUES (?, ?, ?)",
-                (ticket_id, now, deadline),
+                text("INSERT INTO llm_queue (ticket_id, created_at, expires_at) VALUES (:id, :now, :exp)"),
+                {"id": ticket_id, "now": now, "exp": deadline},
             )
-            conn.execute("COMMIT")
-        except InferenceOverloaded:
-            raise
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
-        finally:
-            self._close_if_needed(conn)
 
     def _try_promote(self, ticket_id: str, lease_id: str) -> bool:
-        now = time.monotonic()
-        conn = self._connect()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            self._purge_expired(conn, now)
-            active = conn.execute("SELECT COUNT(*) FROM llm_leases").fetchone()[0]
-            head_row = conn.execute(
-                "SELECT ticket_id FROM llm_queue ORDER BY created_at ASC, ticket_id ASC LIMIT 1"
-            ).fetchone()
-            if active < self._max_in_flight and (head_row is None or head_row[0] == ticket_id):
-                conn.execute("DELETE FROM llm_queue WHERE ticket_id = ?", (ticket_id,))
+        now = time.time()
+        with self._engine.begin() as conn:
+            self._lock_and_purge(conn, now)
+            active = int(conn.execute(text("SELECT COUNT(*) FROM llm_leases")).scalar_one())
+            head_id = conn.execute(
+                text("SELECT ticket_id FROM llm_queue ORDER BY created_at ASC, ticket_id ASC LIMIT 1")
+            ).scalar()
+            if active < self._max_in_flight and (head_id is None or head_id == ticket_id):
+                conn.execute(text("DELETE FROM llm_queue WHERE ticket_id = :id"), {"id": ticket_id})
                 conn.execute(
-                    "INSERT INTO llm_leases (lease_id, expires_at) VALUES (?, ?)",
-                    (lease_id, now + self._lease_ttl_seconds),
+                    text("INSERT INTO llm_leases (lease_id, expires_at) VALUES (:id, :exp)"),
+                    {"id": lease_id, "exp": now + self._lease_ttl_seconds},
                 )
-                conn.execute("UPDATE llm_metrics SET accepted = accepted + 1 WHERE id = 1")
-                conn.execute("COMMIT")
+                conn.execute(text("UPDATE llm_metrics SET accepted = accepted + 1 WHERE id = 1"))
                 return True
-            conn.execute("COMMIT")
             return False
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
-        finally:
-            self._close_if_needed(conn)
 
     def _abandon_ticket(self, ticket_id: str, count_rejected: bool) -> None:
-        conn = self._connect()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            conn.execute("DELETE FROM llm_queue WHERE ticket_id = ?", (ticket_id,))
+        with self._engine.begin() as conn:
+            conn.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": _ADMISSION_LOCK_KEY})
+            conn.execute(text("DELETE FROM llm_queue WHERE ticket_id = :id"), {"id": ticket_id})
             if count_rejected:
-                conn.execute("UPDATE llm_metrics SET rejected = rejected + 1 WHERE id = 1")
-            conn.execute("COMMIT")
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
-        finally:
-            self._close_if_needed(conn)
+                conn.execute(text("UPDATE llm_metrics SET rejected = rejected + 1 WHERE id = 1"))
 
     def acquire(self) -> str:
         lease_id = str(uuid.uuid4())
         if self._try_claim_immediate(lease_id):
             return lease_id
 
-        deadline = time.monotonic() + self._max_wait_seconds
+        deadline = time.time() + self._max_wait_seconds
         ticket_id = str(uuid.uuid4())
         self._enqueue(ticket_id, deadline)
         try:
             while True:
-                if time.monotonic() >= deadline:
+                if time.time() >= deadline:
                     self._abandon_ticket(ticket_id, count_rejected=True)
                     raise InferenceOverloaded("Inference queue wait limit exceeded")
                 if self._try_promote(ticket_id, lease_id):
                     return lease_id
-                time.sleep(min(self._poll_interval, max(0.001, deadline - time.monotonic())))
+                time.sleep(min(self._poll_interval, max(0.001, deadline - time.time())))
         except BaseException:
             self._abandon_ticket(ticket_id, count_rejected=False)
             raise
 
     async def acquire_async(self) -> str:
         lease_id = str(uuid.uuid4())
-        if self._try_claim_immediate(lease_id):
+        if await asyncio.to_thread(self._try_claim_immediate, lease_id):
             return lease_id
 
-        deadline = time.monotonic() + self._max_wait_seconds
+        deadline = time.time() + self._max_wait_seconds
         ticket_id = str(uuid.uuid4())
-        self._enqueue(ticket_id, deadline)
+        await asyncio.to_thread(self._enqueue, ticket_id, deadline)
         try:
             while True:
-                if time.monotonic() >= deadline:
-                    self._abandon_ticket(ticket_id, count_rejected=True)
+                if time.time() >= deadline:
+                    await asyncio.to_thread(self._abandon_ticket, ticket_id, True)
                     raise InferenceOverloaded("Inference queue wait limit exceeded")
-                if self._try_promote(ticket_id, lease_id):
+                if await asyncio.to_thread(self._try_promote, ticket_id, lease_id):
                     return lease_id
-                await asyncio.sleep(min(self._poll_interval, max(0.001, deadline - time.monotonic())))
+                await asyncio.sleep(min(self._poll_interval, max(0.001, deadline - time.time())))
         except BaseException:
-            self._abandon_ticket(ticket_id, count_rejected=False)
+            await asyncio.to_thread(self._abandon_ticket, ticket_id, False)
             raise
 
     def release(self, succeeded: bool, latency_seconds: float, lease_id: str | None = None) -> None:
-        conn = self._connect()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
+        with self._engine.begin() as conn:
+            conn.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": _ADMISSION_LOCK_KEY})
             if lease_id is not None:
-                conn.execute("DELETE FROM llm_leases WHERE lease_id = ?", (lease_id,))
+                conn.execute(text("DELETE FROM llm_leases WHERE lease_id = :id"), {"id": lease_id})
             else:
                 conn.execute(
-                    "DELETE FROM llm_leases WHERE rowid IN (SELECT rowid FROM llm_leases LIMIT 1)"
+                    text("DELETE FROM llm_leases WHERE lease_id IN (SELECT lease_id FROM llm_leases LIMIT 1)")
                 )
             if succeeded:
                 conn.execute(
-                    """
-                    UPDATE llm_metrics
-                    SET completed = completed + 1,
-                        total_latency_seconds = total_latency_seconds + ?
-                    WHERE id = 1
-                    """,
-                    (latency_seconds,),
+                    text(
+                        """
+                        UPDATE llm_metrics
+                        SET completed = completed + 1,
+                            total_latency_seconds = total_latency_seconds + :lat
+                        WHERE id = 1
+                        """
+                    ),
+                    {"lat": float(latency_seconds)},
                 )
             else:
                 conn.execute(
-                    """
-                    UPDATE llm_metrics
-                    SET failed = failed + 1,
-                        total_latency_seconds = total_latency_seconds + ?
-                    WHERE id = 1
-                    """,
-                    (latency_seconds,),
+                    text(
+                        """
+                        UPDATE llm_metrics
+                        SET failed = failed + 1,
+                            total_latency_seconds = total_latency_seconds + :lat
+                        WHERE id = 1
+                        """
+                    ),
+                    {"lat": float(latency_seconds)},
                 )
-            conn.execute("COMMIT")
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
-        finally:
-            self._close_if_needed(conn)
 
     def snapshot(self) -> InferenceMetrics:
-        now = time.monotonic()
-        conn = self._connect()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            self._purge_expired(conn, now)
-            in_flight = conn.execute("SELECT COUNT(*) FROM llm_leases").fetchone()[0]
-            queue_depth = conn.execute("SELECT COUNT(*) FROM llm_queue").fetchone()[0]
-            accepted, rejected, failed, completed, total_latency = conn.execute(
-                "SELECT accepted, rejected, failed, completed, total_latency_seconds FROM llm_metrics WHERE id = 1"
+        now = time.time()
+        with self._engine.begin() as conn:
+            self._lock_and_purge(conn, now)
+            in_flight = int(conn.execute(text("SELECT COUNT(*) FROM llm_leases")).scalar_one())
+            queue_depth = int(conn.execute(text("SELECT COUNT(*) FROM llm_queue")).scalar_one())
+            row = conn.execute(
+                text(
+                    "SELECT accepted, rejected, failed, completed, total_latency_seconds "
+                    "FROM llm_metrics WHERE id = 1"
+                )
             ).fetchone()
-            conn.execute("COMMIT")
+            accepted, rejected, failed, completed, total_latency = (
+                (int(row[0]), int(row[1]), int(row[2]), int(row[3]), float(row[4]))
+                if row is not None
+                else (0, 0, 0, 0, 0.0)
+            )
             return InferenceMetrics(
                 in_flight=in_flight,
                 queue_depth=queue_depth,
@@ -295,11 +218,6 @@ class SharedSqliteAdmission:
                 max_in_flight=self._max_in_flight,
                 max_queue_depth=self._max_queue_depth,
             )
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
-        finally:
-            self._close_if_needed(conn)
 
 
 _LUA_ACQUIRE = """

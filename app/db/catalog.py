@@ -69,7 +69,7 @@ class QueryDefinition:
             raise ValueError(f"Query {self.identifier} is not a SELECT statement")
 
 
-# Synthetic example only (backward-compatible with sample_db.sqlite3 tests).
+# Synthetic example only (PostgreSQL table employee_directory).
 SAMPLE_QUERY_CATALOG: dict[str, QueryDefinition] = {
     "directory.by_department": QueryDefinition(
         identifier="directory.by_department",
@@ -191,8 +191,8 @@ ENTERPRISE_QUERY_CATALOG: dict[str, QueryDefinition] = {
         identifier="hr.department_leave_summary",
         statement="""
             SELECT e.department_code, lb.leave_type, COUNT(*) AS employee_count,
-                   ROUND(AVG(lb.remaining_days), 2) AS avg_remaining_days,
-                   ROUND(SUM(lb.used_days), 2) AS total_used_days
+                   ROUND(AVG(lb.remaining_days)::numeric, 2) AS avg_remaining_days,
+                   ROUND(SUM(lb.used_days)::numeric, 2) AS total_used_days
             FROM leave_balances lb
             JOIN employees e ON e.sub = lb.employee_sub
             WHERE lb.fiscal_year = :fiscal_year

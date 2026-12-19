@@ -1,26 +1,25 @@
-"""SQLAlchemy execution of reviewed, parameterized catalog entries with identity binding."""
+"""SQLAlchemy execution of reviewed, parameterized PostgreSQL catalog queries with identity binding."""
 
 from __future__ import annotations
 
 import json
 import re
-import sqlite3
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 from pydantic import ValidationError
-from sqlalchemy import Engine, create_engine, text
-from sqlalchemy.engine import make_url
+from sqlalchemy import Engine, text
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 from app.audit import AuditSink, new_event
 from app.auth.service import Identity
 from app.cache import BoundedTTLCache
 from app.db.catalog import QueryDefinition
+from app.db.pool import create_postgres_async_engine, create_postgres_sync_engine
 
 RESERVED_PARAMETER_PREFIXES: tuple[str, ...] = ("ctx_", "_ctx_", "sys_", "internal_")
 _FORBIDDEN_SQL_RE = re.compile(
-    r"(;|--|/\*|\b(?:INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|ATTACH|DETACH|PRAGMA|VACUUM|GRANT|REVOKE|COPY)\b)",
+    r"(;|--|/\*|\b(?:INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|ATTACH|DETACH|PRAGMA|VACUUM|GRANT|REVOKE|COPY|TRUNCATE)\b)",
     re.IGNORECASE,
 )
 
@@ -63,20 +62,34 @@ def validate_catalog_static_safety(catalog: dict[str, QueryDefinition]) -> None:
             raise ValueError(f"Catalog query {name!r} contains forbidden SQL token or comment")
 
 
-def create_read_only_engine(database_url: str) -> Engine:
-    """Create a read-only engine; enforces SQLite URI mode=ro for existing local files."""
-    url = make_url(database_url)
-    is_sqlite = url.drivername.startswith("sqlite")
-    if is_sqlite and url.database and url.database != ":memory:":
-        db_path = Path(url.database)
-        if db_path.exists():
-            ro_uri = f"file:{db_path.resolve().as_posix()}?mode=ro"
-            return create_engine(
-                f"{url.drivername}://",
-                creator=lambda uri=ro_uri: sqlite3.connect(uri, uri=True, check_same_thread=False),
-                pool_pre_ping=False,
-            )
-    return create_engine(url, pool_pre_ping=not is_sqlite)
+def create_read_only_engine(
+    database_url: str,
+    *,
+    pool_size: int = 10,
+    max_overflow: int = 20,
+) -> Engine:
+    """Create a pooled PostgreSQL read-only SQLAlchemy Engine (default_transaction_read_only=on)."""
+    return create_postgres_sync_engine(
+        database_url,
+        pool_size=pool_size,
+        max_overflow=max_overflow,
+        read_only=True,
+    )
+
+
+def create_read_only_async_engine(
+    database_url: str,
+    *,
+    pool_size: int = 10,
+    max_overflow: int = 20,
+) -> AsyncEngine:
+    """Create a pooled PostgreSQL read-only AsyncEngine (default_transaction_read_only=on)."""
+    return create_postgres_async_engine(
+        database_url,
+        pool_size=pool_size,
+        max_overflow=max_overflow,
+        read_only=True,
+    )
 
 
 def _resolve_context_parameters(
@@ -100,6 +113,8 @@ def _resolve_context_parameters(
 
 
 class DatabaseQueryService:
+    """Executes reviewed read-only catalog queries against PostgreSQL with strict parameter & RLS context binding."""
+
     def __init__(
         self,
         engine: Engine,
@@ -109,9 +124,11 @@ class DatabaseQueryService:
         timeout_seconds: int,
         cache_ttl_seconds: float = 15.0,
         cache_max_size: int = 128,
+        async_engine: AsyncEngine | None = None,
     ) -> None:
         validate_catalog_static_safety(catalog)
         self._engine = engine
+        self._async_engine = async_engine
         self._catalog = catalog
         self._audit_sink = audit_sink
         self._max_result_rows = max_result_rows
@@ -121,7 +138,13 @@ class DatabaseQueryService:
             ttl_seconds=cache_ttl_seconds,
         )
 
-    def execute(self, query_id: str, raw_parameters: dict[str, Any], identity: Identity, request_id: str) -> QueryResult:
+    def _prepare(
+        self,
+        query_id: str,
+        raw_parameters: dict[str, Any],
+        identity: Identity,
+        request_id: str,
+    ) -> tuple[QueryDefinition, dict[str, Any], dict[str, Any], tuple[str, str, str]]:
         definition = self._catalog.get(query_id)
         if definition is None:
             self._audit_sink.record(new_event("database_query", "denied", request_id, identity.subject, query_id))
@@ -129,7 +152,6 @@ class DatabaseQueryService:
         if definition.required_permission not in identity.permissions:
             self._audit_sink.record(new_event("database_query", "denied", request_id, identity.subject, query_id))
             raise DatabasePermissionError("Database access is not permitted")
-
         if not isinstance(raw_parameters, dict):
             self._audit_sink.record(new_event("database_query", "denied", request_id, identity.subject, query_id))
             raise QueryInputError("Query parameters must be an object")
@@ -157,25 +179,98 @@ class DatabaseQueryService:
             self._audit_sink.record(new_event("database_query", "denied", request_id, identity.subject, query_id))
             raise
 
-        bound_parameters = {**user_parameters, **context_parameters}
         cache_key = (
             query_id,
             json.dumps(user_parameters, sort_keys=True, default=str),
             json.dumps(context_parameters, sort_keys=True, default=str),
+        )
+        return definition, user_parameters, context_parameters, cache_key
+
+    def _rls_params(self, identity: Identity) -> dict[str, str]:
+        return {
+            "rls_sub": identity.subject,
+            "rls_dept": identity.department or "",
+            "rls_roles": ",".join(sorted(identity.roles)),
+        }
+
+    def execute(self, query_id: str, raw_parameters: dict[str, Any], identity: Identity, request_id: str) -> QueryResult:
+        definition, user_parameters, context_parameters, cache_key = self._prepare(
+            query_id, raw_parameters, identity, request_id
         )
         cached = self._cache.get(cache_key)
         if cached is not None:
             self._audit_sink.record(new_event("database_query", "allowed", request_id, identity.subject, query_id))
             return cached
 
+        bound_parameters = {**user_parameters, **context_parameters}
+        timeout_ms = max(1000, int(self._timeout_seconds) * 1000)
         try:
-            with self._engine.connect() as connection:
-                if self._engine.dialect.name == "sqlite":
-                    connection.execute(text("PRAGMA query_only = ON"))
-                result = connection.execute(
-                    text(definition.statement).execution_options(timeout=self._timeout_seconds),
-                    bound_parameters,
+            with self._engine.begin() as connection:
+                connection.execute(text("SET TRANSACTION READ ONLY"))
+                connection.execute(
+                    text("SELECT set_config('statement_timeout', :timeout_ms, true)"),
+                    {"timeout_ms": str(timeout_ms)},
                 )
+                connection.execute(
+                    text(
+                        "SELECT set_config('app.ctx_sub', :rls_sub, true), "
+                        "set_config('app.ctx_department', :rls_dept, true), "
+                        "set_config('app.ctx_roles', :rls_roles, true)"
+                    ),
+                    self._rls_params(identity),
+                )
+                result = connection.execute(text(definition.statement), bound_parameters)
+                mappings = result.mappings().fetchmany(self._max_result_rows + 1)
+        except Exception as error:
+            self._audit_sink.record(new_event("database_query", "failed", request_id, identity.subject, query_id))
+            raise DatabaseQueryError("Approved query execution failed") from error
+
+        truncated = len(mappings) > self._max_result_rows
+        rows = [dict(row) for row in mappings[: self._max_result_rows]]
+        columns = list(rows[0].keys()) if rows else list(result.keys())
+        query_result = QueryResult(query_id=query_id, columns=columns, rows=rows, truncated=truncated)
+        self._cache.set(cache_key, query_result)
+        self._audit_sink.record(new_event("database_query", "allowed", request_id, identity.subject, query_id))
+        return query_result
+
+    async def execute_async(
+        self,
+        query_id: str,
+        raw_parameters: dict[str, Any],
+        identity: Identity,
+        request_id: str,
+    ) -> QueryResult:
+        if self._async_engine is None:
+            import asyncio
+
+            return await asyncio.to_thread(self.execute, query_id, raw_parameters, identity, request_id)
+
+        definition, user_parameters, context_parameters, cache_key = self._prepare(
+            query_id, raw_parameters, identity, request_id
+        )
+        cached = self._cache.get(cache_key)
+        if cached is not None:
+            self._audit_sink.record(new_event("database_query", "allowed", request_id, identity.subject, query_id))
+            return cached
+
+        bound_parameters = {**user_parameters, **context_parameters}
+        timeout_ms = max(1000, int(self._timeout_seconds) * 1000)
+        try:
+            async with self._async_engine.begin() as connection:
+                await connection.execute(text("SET TRANSACTION READ ONLY"))
+                await connection.execute(
+                    text("SELECT set_config('statement_timeout', :timeout_ms, true)"),
+                    {"timeout_ms": str(timeout_ms)},
+                )
+                await connection.execute(
+                    text(
+                        "SELECT set_config('app.ctx_sub', :rls_sub, true), "
+                        "set_config('app.ctx_department', :rls_dept, true), "
+                        "set_config('app.ctx_roles', :rls_roles, true)"
+                    ),
+                    self._rls_params(identity),
+                )
+                result = await connection.execute(text(definition.statement), bound_parameters)
                 mappings = result.mappings().fetchmany(self._max_result_rows + 1)
         except Exception as error:
             self._audit_sink.record(new_event("database_query", "failed", request_id, identity.subject, query_id))

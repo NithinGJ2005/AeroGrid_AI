@@ -16,12 +16,30 @@ class AuthenticationFailure(Exception):
     """Raised when no valid, verified identity can be established."""
 
 
+DEFAULT_ROLE_CLEARANCE: dict[str, int] = {
+    "employee": 1,
+    "engineer": 2,
+    "hr": 2,
+    "analyst": 3,
+    "admin": 4,
+}
+
+
+def resolve_clearance_level(roles: frozenset[str], explicit_level: Any = None) -> int:
+    if isinstance(explicit_level, int) and not isinstance(explicit_level, bool) and explicit_level >= 0:
+        return explicit_level
+    if not roles:
+        return 0
+    return max((DEFAULT_ROLE_CLEARANCE.get(r, 1) for r in roles), default=1)
+
+
 @dataclass(frozen=True)
 class Identity:
     subject: str
     roles: frozenset[str]
     permissions: frozenset[str]
     department: str | None = None
+    clearance_level: int = 1
 
 
 class Authenticator(Protocol):
@@ -44,7 +62,14 @@ def _identity_from_claims(claims: dict[str, Any], settings: Settings) -> Identit
     )
     raw_dept = claims.get("department")
     department = raw_dept.strip() if isinstance(raw_dept, str) and raw_dept.strip() else None
-    return Identity(subject=subject, roles=roles, permissions=permissions, department=department)
+    clearance = resolve_clearance_level(roles, claims.get("clearance_level"))
+    return Identity(
+        subject=subject,
+        roles=roles,
+        permissions=permissions,
+        department=department,
+        clearance_level=clearance,
+    )
 
 
 class DevelopmentTokenAuthenticator:
@@ -185,11 +210,21 @@ class LocalAccountAuthenticator:
         permissions = frozenset(
             permission for role in roles for permission in self._settings.role_permission_map.get(role, [])
         )
-        raw_dept = claims.get("department") or getattr(account, "department", None)
+        raw_dept = claims.get("department") or getattr(account, "department_code", None) or getattr(account, "department", None)
         department = raw_dept.strip() if isinstance(raw_dept, str) and raw_dept.strip() else None
         if department is None and self._department_lookup is not None:
             department = self._department_lookup(subject)
-        return Identity(subject=subject, roles=roles, permissions=permissions, department=department)
+        explicit_clearance = getattr(account, "clearance_level", None)
+        if explicit_clearance is None:
+            explicit_clearance = claims.get("clearance_level")
+        clearance = resolve_clearance_level(roles, explicit_clearance)
+        return Identity(
+            subject=subject,
+            roles=roles,
+            permissions=permissions,
+            department=department,
+            clearance_level=clearance,
+        )
 
 
 def build_authenticator(

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import sys
 from enum import Enum
 from functools import lru_cache
 from pathlib import Path
@@ -87,7 +86,6 @@ class Settings(BaseSettings):
     enable_development_auth: bool = True
     auth_mode: AuthMode = AuthMode.DEVELOPMENT
     auth_audience: str = Field(default="enterprise-intranet-assistant", min_length=1)
-    auth_db_path: Path = Field(default=Path("auth.sqlite3"))
     admin_initial_password: SecretStr | None = None
     allowed_origins: list[str] = Field(default_factory=lambda: ["http://127.0.0.1:8000", "http://localhost:8000"])
     password_hash_iterations: int = Field(default=600_000, ge=100_000, le=2_000_000)
@@ -98,16 +96,18 @@ class Settings(BaseSettings):
     session_expiry_minutes: int = Field(default=480, ge=5, le=10080)
     audit_log_path: Path | None = None
     audit_retention_days: int = Field(default=365, ge=1)
+    # Primary PostgreSQL 16+ database (pgvector + FTS + auth + conversations + catalog)
     database_url: str | None = None
-    db_catalog: Literal["sample", "enterprise"] = "sample"
+    database_read_only_url: str | None = None
+    db_pool_size: int = Field(default=10, ge=1, le=100)
+    db_max_overflow: int = Field(default=20, ge=0, le=200)
+    db_catalog: Literal["sample", "enterprise"] = "enterprise"
     database_read_only: bool = True
     database_query_timeout_seconds: int = Field(default=10, ge=1, le=300)
     database_max_result_rows: int = Field(default=100, ge=1, le=1000)
     document_roots: list[Path] = Field(default_factory=list)
-    document_index_db_path: Path | None = None
-    rag_backend: Literal["fts5", "hybrid"] = "fts5"
+    rag_backend: Literal["hybrid", "fts"] = "hybrid"
     rag_embedding_model_dir: Path | None = None
-    rag_hybrid_index_db_path: Path | None = None
     document_chunk_size: int = Field(default=800, ge=100, le=5000)
     document_chunk_overlap: int = Field(default=120, ge=0, le=1000)
     llm_enabled: bool = False
@@ -120,14 +120,12 @@ class Settings(BaseSettings):
     llm_max_concurrent_generations: int = Field(default=2, ge=1, le=256)
     llm_max_queue_depth: int = Field(default=10, ge=0, le=10000)
     llm_max_queue_wait_seconds: int = Field(default=30, ge=0, le=600)
-    llm_admission_backend: Literal["local", "sqlite", "redis"] = "local"
-    llm_admission_db_path: Path | None = None
+    llm_admission_backend: Literal["local", "postgres", "redis"] = "local"
     llm_admission_lease_ttl_seconds: int = Field(default=90, ge=10, le=1800)
     redis_url: str | None = None
     llm_internal_only: bool = True
     llm_native_tool_calling: bool = False
     orchestration_max_iterations: int = Field(default=3, ge=1, le=10)
-    conversation_db_path: Path | None = None
     conversation_max_history_messages: int = Field(default=10, ge=0, le=100)
     conversation_history_char_budget: int = Field(default=6000, ge=500, le=32000)
     conversation_retention_days: int = Field(default=30, ge=1, le=3650)
@@ -136,6 +134,16 @@ class Settings(BaseSettings):
         default_factory=_default_dev_demo_accounts,
         description="Explicit development-only demo accounts. Strictly purged in production.",
     )
+
+    @field_validator("database_url", "database_read_only_url")
+    @classmethod
+    def validate_postgres_dsn(cls, v: str | None) -> str | None:
+        if v is None or not v.strip():
+            return None
+        from app.db.pool import normalize_postgres_url
+
+        normalize_postgres_url(v, async_driver=False)
+        return v.strip()
 
     @field_validator("web_concurrency", mode="before")
     @classmethod
@@ -150,6 +158,7 @@ class Settings(BaseSettings):
             return max(1, int(env_val.strip()))
         try:
             import sys
+
             args = sys.argv
             for i, arg in enumerate(args):
                 if arg in ("--workers", "-w") and i + 1 < len(args) and args[i + 1].isdigit():
@@ -165,7 +174,9 @@ class Settings(BaseSettings):
     @field_validator("role_permission_map")
     @classmethod
     def validate_role_permission_map(cls, role_map: dict[str, list[str]]) -> dict[str, list[str]]:
-        invalid = {permission for values in role_map.values() for permission in values if permission not in ALLOWED_PERMISSIONS}
+        invalid = {
+            permission for values in role_map.values() for permission in values if permission not in ALLOWED_PERMISSIONS
+        }
         if invalid:
             raise ValueError(f"ROLE_PERMISSION_MAP contains unsupported permissions: {sorted(invalid)}")
         return role_map
@@ -228,6 +239,8 @@ class Settings(BaseSettings):
             raise ValueError("LLM_INTERNAL_ONLY must remain true")
         if self.llm_admission_backend == "redis" and not self.redis_url:
             raise ValueError("REDIS_URL is required when LLM_ADMISSION_BACKEND is redis")
+        if self.llm_admission_backend == "postgres" and not self.database_url:
+            raise ValueError("DATABASE_URL is required when LLM_ADMISSION_BACKEND is postgres")
         if self.llm_admission_backend == "local" and self.web_concurrency > self.llm_max_concurrent_generations:
             raise ValueError(
                 f"Unsupported concurrency configuration: WEB_CONCURRENCY ({self.web_concurrency}) "
@@ -237,7 +250,7 @@ class Settings(BaseSettings):
                 f"exceeding the global hardware budget of {self.llm_max_concurrent_generations}. "
                 f"Either increase LLM_MAX_CONCURRENT_GENERATIONS to at least {self.web_concurrency}, "
                 f"reduce WEB_CONCURRENCY to at most {self.llm_max_concurrent_generations}, "
-                f"or set LLM_ADMISSION_BACKEND to 'sqlite' or 'redis'."
+                f"or set LLM_ADMISSION_BACKEND to 'postgres' or 'redis'."
             )
         return self
 

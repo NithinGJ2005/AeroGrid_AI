@@ -233,17 +233,11 @@ class LocalLLMClient:
 
         backend = getattr(settings, "llm_admission_backend", "local")
         lease_ttl = getattr(settings, "llm_admission_lease_ttl_seconds", 90)
-        if backend == "sqlite":
-            from app.llm.admission import SharedSqliteAdmission
+        if backend == "postgres":
+            from app.llm.admission import PostgresAdmission
 
-            default_db = (
-                ":memory:"
-                if str(getattr(settings, "auth_db_path", "")) == ":memory:"
-                else settings.auth_db_path.parent / "llm_admission.sqlite3"
-            )
-            db_path = getattr(settings, "llm_admission_db_path", None) or default_db
-            self._admission: Any = SharedSqliteAdmission(
-                db_path=db_path,
+            self._admission: Any = PostgresAdmission(
+                database_url=getattr(settings, "database_url", None),
                 max_in_flight=settings.llm_max_concurrent_generations,
                 max_queue_depth=settings.llm_max_queue_depth,
                 max_wait_seconds=settings.llm_max_queue_wait_seconds,
