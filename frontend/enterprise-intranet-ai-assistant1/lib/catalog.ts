@@ -1,5 +1,4 @@
-import { resolveDemoAnswer } from './demo-backend'
-import type { AuditEvent, Conversation, Scope, ToolCall } from './types'
+import type { AuditEvent, Conversation, Scope } from './types'
 
 export const SCOPES: { id: Scope; label: string; short: string }[] = [
   { id: 'all', label: 'All Intranet', short: 'All' },
@@ -94,68 +93,7 @@ const now = Date.now()
 const HOUR = 3_600_000
 const DAY = 24 * HOUR
 
-function seed(id: string, title: string, ageMs: number, scope: Scope, toolCall: ToolCall): Conversation {
-  const at = now - ageMs
-  const answer = resolveDemoAnswer(title)
-  return {
-    id,
-    title,
-    updatedAt: at,
-    messages: [
-      { id: `${id}-u`, role: 'user', content: title, createdAt: at - 4000, author: 'Elena Marsh', scope },
-      {
-        id: `${id}-a`,
-        role: 'assistant',
-        content: answer.response,
-        createdAt: at,
-        scope,
-        citations: answer.citations,
-        latencyMs: 2810,
-        toolCalls: [
-          {
-            ...toolCall,
-            status: 'complete',
-            durationMs: 1240,
-            summary: `${answer.citations.length} citation${answer.citations.length === 1 ? '' : 's'} retrieved`,
-          },
-        ],
-      },
-    ],
-  }
-}
-
-export const SEED_CONVERSATIONS: Conversation[] = [
-  seed('c1', 'Credential rotation rules for production API keys', 2 * HOUR, 'docs', {
-    tool: 'search_documents',
-    args: { query: 'rotation production api keys', limit: 3 },
-    status: 'complete',
-    detail: 'Scanned 22 indexed chunks from /data/documents/security/it_security_sop.md',
-  }),
-  seed('c2', 'Data Engineering budget remaining FY2026', 5 * HOUR, 'sql', {
-    tool: 'query_database',
-    args: { template: 'department_budget_lookup', department: 'Data Engineering', fy: 2026 },
-    status: 'complete',
-    detail: 'Executed approved template department_budget_lookup on PostgreSQL (read-only)',
-  }),
-  seed('c3', 'Parental leave eligibility after 90 days', DAY + 3 * HOUR, 'docs', {
-    tool: 'search_documents',
-    args: { query: 'parental leave eligibility', limit: 3 },
-    status: 'complete',
-    detail: 'Scanned 14 indexed chunks from /data/documents/hr/hr_benefits_2026.pdf',
-  }),
-  seed('c4', 'Travel reimbursement over $2,500', 3 * DAY, 'docs', {
-    tool: 'search_documents',
-    args: { query: 'travel reimbursement threshold', limit: 3 },
-    status: 'complete',
-    detail: 'Scanned 9 indexed chunks from /data/documents/finance/finance_travel_policy.pdf',
-  }),
-  seed('c5', 'Staff directory — Data Engineering', 5 * DAY, 'sql', {
-    tool: 'query_database',
-    args: { template: 'staff_directory_by_department', department: 'Data Engineering' },
-    status: 'complete',
-    detail: 'Executed approved template staff_directory_by_department on PostgreSQL (read-only)',
-  }),
-]
+export const SEED_CONVERSATIONS: Conversation[] = []
 
 export const SEED_AUDIT: AuditEvent[] = [
   { id: 'a3', at: now - 2 * HOUR, event: 'mcp_tool_execute', status: 'allowed', latencyMs: 184, correlationId: 'cor_7f3a91c0d2e4', detail: 'search_documents' },

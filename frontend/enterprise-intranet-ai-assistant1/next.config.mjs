@@ -1,6 +1,7 @@
 const backendUrl = process.env.INTRANET_BACKEND_URL || 'https://127.0.0.1'
 
 const nextConfig = {
+  output: 'standalone',
   typescript: {
     ignoreBuildErrors: true,
   },
