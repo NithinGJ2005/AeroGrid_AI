@@ -91,6 +91,7 @@ services:
       - LLM_BASE_URL=${LLM_BASE_URL:-http://host.docker.internal:11434/v1}
       - LLM_ALLOWED_HOSTS=${LLM_ALLOWED_HOSTS:-["host.docker.internal"]}
       - LLM_MODEL=${LLM_MODEL:-qwen2.5:3b}
+      - LLM_WARMUP_ON_STARTUP=${LLM_WARMUP_ON_STARTUP:-true}
       - LLM_INTERNAL_ONLY=true
       - DOCUMENT_ROOTS=["/app/sample_docs"]
       - APPROVERS_CONFIG_FILE=/etc/intranet-assistant/authorized_approvers.json
@@ -123,6 +124,31 @@ services:
     command: ["redis-server", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction", "--save", ""]
     networks:
       - internal_app
+    security_opt:
+      - no-new-privileges:true
+
+  ollama:
+    profiles: ["ollama"]
+    image: ollama/ollama:latest
+    container_name: intranet-ollama
+    restart: unless-stopped
+    environment:
+      - OLLAMA_KEEP_ALIVE=-1
+      - OLLAMA_MAX_LOADED_MODELS=1
+      - OLLAMA_FLASH_ATTENTION=1
+      - OLLAMA_KV_CACHE_TYPE=q8_0
+      - OLLAMA_NUM_PARALLEL=4
+      - OLLAMA_MAX_QUEUE=64
+      - OLLAMA_NO_CLOUD=1
+    volumes:
+      - ollama_data:/root/.ollama
+    networks:
+      - isolated_backend
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
     security_opt:
       - no-new-privileges:true
 
@@ -178,3 +204,4 @@ networks:
 volumes:
   audit_data:
   postgres_data:
+  ollama_data:

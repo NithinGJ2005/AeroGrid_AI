@@ -117,6 +117,7 @@ class Settings(BaseSettings):
     llm_max_output_tokens: int = Field(default=512, ge=1, le=4096)
     llm_context_budget_tokens: int = Field(default=4096, ge=256, le=32768)
     llm_request_timeout_seconds: int = Field(default=60, ge=1, le=600)
+    llm_warmup_on_startup: bool = False
     llm_max_concurrent_generations: int = Field(default=2, ge=1, le=256)
     llm_max_queue_depth: int = Field(default=10, ge=0, le=10000)
     llm_max_queue_wait_seconds: int = Field(default=30, ge=0, le=600)

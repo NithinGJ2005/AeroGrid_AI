@@ -479,6 +479,27 @@ class LocalLLMClient:
     def metrics(self) -> InferenceMetrics:
         return self._admission.snapshot()
 
+    async def warmup_async(self) -> bool:
+        """Send a single 1-token request to pre-load model weights into GPU memory."""
+        if self._async_client is None:
+            return False
+        payload = {
+            "model": self._model,
+            "messages": [{"role": "user", "content": "ping"}],
+            "max_tokens": 1,
+            "temperature": 0.0,
+            "stream": False,
+        }
+        try:
+            response = await self._async_client.post(
+                f"{self._base_url}/chat/completions",
+                json=payload,
+                timeout=max(float(self._timeout), 120.0),
+            )
+            return response.status_code < 400
+        except (httpx.HTTPError, OSError, ValueError):
+            return False
+
     def close(self) -> None:
         if hasattr(self._client, "close"):
             try:

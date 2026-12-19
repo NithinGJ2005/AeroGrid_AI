@@ -178,6 +178,21 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         anyio.to_thread.current_default_thread_limiter().total_tokens = limiter_tokens
     except Exception:
         pass
+    llm_client = getattr(app.state, "llm_client", None)
+    if (
+        getattr(settings, "llm_warmup_on_startup", False)
+        and llm_client is not None
+        and hasattr(llm_client, "warmup_async")
+    ):
+        started_warmup = time.perf_counter()
+        warmed = await llm_client.warmup_async()
+        logger.info(
+            "llm_warmup_complete",
+            extra={
+                "warmed": warmed,
+                "duration_ms": round((time.perf_counter() - started_warmup) * 1000, 2),
+            },
+        )
     app.state.ready = True
     try:
         yield
