@@ -22,6 +22,8 @@ logs/
 *.log
 *.jsonl
 *.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
 certs/
 *.zip
 
