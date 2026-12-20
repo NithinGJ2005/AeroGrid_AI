@@ -1,0 +1,94 @@
+name: AeroGrid AI CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  lint-security-frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python lint/security tools
+        run: python -m pip install --upgrade pip ruff bandit
+
+      - name: Static checks and secret audits
+        run: |
+          ruff check app scripts
+          bandit -r app scripts -ll
+          python scripts/audit_sql_entrypoints.py
+          python scripts/audit_hardcoded_secrets.py
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+          cache-dependency-path: frontend/enterprise-intranet-ai-assistant1/pnpm-lock.yaml
+
+      - name: Frontend build and audit
+        working-directory: frontend/enterprise-intranet-ai-assistant1
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run build
+          pnpm audit --prod
+
+  test-live-services:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_DB: aerogrid_test
+          POSTGRES_USER: aerogrid
+          POSTGRES_PASSWORD: ci-ephemeral-password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U aerogrid -d aerogrid_test"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=5
+      redis:
+        image: redis:7.4.12-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=10s
+          --health-timeout=3s
+          --health-retries=3
+
+    env:
+      DATABASE_URL: postgresql+psycopg://aerogrid:ci-ephemeral-password@127.0.0.1:5432/aerogrid_test
+      TEST_DATABASE_URL: postgresql+psycopg://aerogrid:ci-ephemeral-password@127.0.0.1:5432/aerogrid_test
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install project dependencies
+        run: python -m pip install --upgrade pip && python -m pip install -e ".[dev,redis,metrics]"
+
+      - name: Apply Alembic migrations and verify fail-closed RLS
+        run: |
+          python -m alembic upgrade head
+          PSQL_URL="${DATABASE_URL/+psycopg/}"
+          psql "$PSQL_URL" -v ON_ERROR_STOP=1 -f app/db/schema/postgres_rls.sql
+          test "$(psql "$PSQL_URL" -tAc "BEGIN; SET LOCAL ROLE aerogrid_app_ro; SELECT COUNT(*) FROM leave_balances; ROLLBACK;" | tail -n1 | tr -d ' ')" = "0"
+
+      - name: Run full pytest suite against PostgreSQL 16 + pgvector
+        run: python -m pytest -q

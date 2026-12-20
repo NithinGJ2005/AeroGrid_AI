@@ -35,6 +35,9 @@ rag = [
 redis = [
   "redis>=5.2.0,<8.0.0",
 ]
+metrics = [
+  "prometheus-client>=0.21.0,<1.0.0",
+]
 
 [tool.setuptools.packages.find]
 where = ["."]

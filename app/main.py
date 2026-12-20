@@ -33,6 +33,7 @@ from app.db.service import (
 from app.documents.service import DocumentIndexer
 from app.llm.service import InferenceOverloaded, InferenceUnavailable, LocalLLMClient
 from app.logging_config import configure_logging
+from app.routers.health import router as health_router
 from app.routers.ui_summary import router as ui_summary_router
 from app.orchestration.mcp import (
     DatabaseQueryMCPTool,
@@ -544,22 +545,8 @@ def create_app(
             getattr(request.state, "request_id", str(uuid.uuid4())),
         )
 
+    app.include_router(health_router)
     app.include_router(ui_summary_router)
-
-    @app.get("/health/live", response_model=HealthResponse, tags=["operations"])
-    async def liveness(request: Request) -> HealthResponse:
-        return HealthResponse(status="alive", request_id=request.state.request_id)
-
-    @app.get("/health/ready", response_model=HealthResponse, tags=["operations"])
-    async def readiness(request: Request):
-        if not app.state.ready:
-            return safe_error_response(
-                status.HTTP_503_SERVICE_UNAVAILABLE,
-                "not_ready",
-                "The service is not ready.",
-                request.state.request_id,
-            )
-        return HealthResponse(status="ready", request_id=request.state.request_id)
 
     @app.get("/api/v1/auth/config", tags=["authentication"])
     async def auth_config_endpoint():
