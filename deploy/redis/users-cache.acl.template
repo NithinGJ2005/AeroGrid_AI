@@ -1,4 +1,6 @@
-# Template ACL for redis-cache. Replace #<sha256_*> with SHA-256 hex digests during provisioning.
+# Template ACL for redis-cache (disposable embeddings, ACL-keyed RAG/SQL results).
+# Replace #<sha256_*> with SHA-256 hex digests during provisioning.
+# Scripting is explicitly disabled (-@scripting) on the cache instance.
 user default off
-user health on #<sha256_health_pass> -@all +ping
-user aerogrid_cache on #<sha256_cache_pass> ~ag:v1:emb:* ~ag:v1:rag:* ~ag:v1:sql:* +get +set +setex +del +mget +ping
+user health on #<sha256_health_pass> resetkeys resetchannels -@all +ping
+user aerogrid_cache on #<sha256_cache_pass> resetkeys resetchannels -@all ~ag:v1:emb:* ~ag:v1:rag:* ~ag:v1:sql:* +ping +hello +client|setinfo +get +set +setex +del +mget -@scripting -@dangerous -@admin
