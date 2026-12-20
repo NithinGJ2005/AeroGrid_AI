@@ -89,7 +89,9 @@ jobs:
           python -m alembic upgrade head
           PSQL_URL="${DATABASE_URL/+psycopg/}"
           psql "$PSQL_URL" -v ON_ERROR_STOP=1 -f app/db/schema/postgres_rls.sql
-          test "$(psql "$PSQL_URL" -tAc "BEGIN; SET LOCAL ROLE aerogrid_app_ro; SELECT COUNT(*) FROM leave_balances; ROLLBACK;" | tail -n1 | tr -d ' ')" = "0"
+          RLS_COUNT="$(psql "$PSQL_URL" -tAc "BEGIN; SET LOCAL ROLE aerogrid_app_ro; SELECT COUNT(*) FROM leave_balances; ROLLBACK;" | grep -E '^[0-9]+$' | tr -d ' ')"
+          echo "RLS row count without set_config: $RLS_COUNT"
+          test "$RLS_COUNT" = "0"
 
       - name: Run full pytest suite against PostgreSQL 16 + pgvector
         run: python -m pytest -q

@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 
 from fastapi import Request
 
-from app.audit import AuditSink, new_event
+from app.audit import new_event
 from app.auth.service import AuthenticationFailure, Identity, bearer_token
 from app.config import Environment
 

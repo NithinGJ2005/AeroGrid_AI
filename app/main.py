@@ -7,7 +7,7 @@ import logging
 import time
 import uuid
 from contextlib import asynccontextmanager
-from typing import AsyncIterator
+from typing import Any, AsyncIterator
 
 from pathlib import Path
 
@@ -39,7 +39,6 @@ from app.orchestration.mcp import (
     DatabaseQueryMCPTool,
     DocumentSearchMCPTool,
     MCPAuthorizationError,
-    MCPError,
     MCPExecutionError,
     MCPToolNotFoundError,
     MCPToolRegistry,
@@ -59,7 +58,6 @@ from app.schemas import (
     ConversationMessageResponse,
     ConversationSummaryResponse,
     ErrorResponse,
-    HealthResponse,
     LoginRequest,
     LoginResponse,
     LogoutResponse,
@@ -76,7 +74,7 @@ from app.schemas import (
     AdminAuditListResponse,
     PasswordResetRequest,
 )
-from app.security import AuthorizationFailure, current_identity, require_permission, validate_csrf
+from app.security import AuthorizationFailure, current_identity, require_permission
 
 logger = logging.getLogger("app")
 

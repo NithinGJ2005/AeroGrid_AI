@@ -147,13 +147,6 @@ def _build_eval_queries(engine: Engine, corpus_root: Path, target_total: int = 1
         "04_analyst_legal": 20,
         "05_security_admin": 25,
     }
-    role_for_part = {
-        "01_general_employee": "employee",
-        "02_engineering": "engineer",
-        "03_hr_people": "hr",
-        "04_analyst_legal": "analyst",
-        "05_security_admin": "admin",
-    }
 
     queries: list[EvalQuery] = []
 

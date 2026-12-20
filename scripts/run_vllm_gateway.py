@@ -43,7 +43,6 @@ async def models():
 @app.post("/v1/chat/completions")
 async def chat_completions(request: Request):
     payload = await request.json()
-    model = payload.get("model", "qwen2.5:1.5b")
     messages = payload.get("messages", [])
     max_tokens = payload.get("max_tokens", 512)
 
