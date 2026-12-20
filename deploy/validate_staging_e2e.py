@@ -15,6 +15,7 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import os
+import secrets
 import sys
 import time
 import urllib3
@@ -79,11 +80,11 @@ def run_e2e_tests():
     check("Quick Sign-in is disabled in production", cfg.get("enable_quick_signin") is False)
     check("Demo accounts list is completely empty", cfg.get("demo_accounts") == [])
 
-    # Rejection of demo account credentials
+    # Rejection of demo account credentials (ephemeral negative-test password)
     r_demo = session.post(
         f"{HTTPS_BASE}/api/v1/auth/login",
         headers=HEADERS_BASE,
-        json={"username": "alice.chen", "password": "EngineeringLead2026!"},
+        json={"username": "alice.employee", "password": f"RejectedDemo-{secrets.token_urlsafe(12)}!"},
         timeout=5,
     )
     check("Demo account credentials rejected with HTTP 401", r_demo.status_code == 401)
