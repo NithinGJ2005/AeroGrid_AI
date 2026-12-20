@@ -1,6 +1,6 @@
 'use client'
 
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -10,7 +10,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
-import { getAuthToken, setAuthToken } from '@/lib/api'
+import { api, type AuthConfig } from '@/lib/api'
 
 interface TokenDialogProps {
   open: boolean
@@ -22,60 +22,96 @@ export function TokenDialog({ open, onOpenChange, onSaved }: TokenDialogProps) {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="sm:max-w-md">
-        {open && <TokenForm onDone={(changed) => (changed && onSaved(), onOpenChange(false))} />}
+        {open && <SignInForm onDone={(ok) => (ok && onSaved(), onOpenChange(false))} />}
       </DialogContent>
     </Dialog>
   )
 }
 
-function TokenForm({ onDone }: { onDone: (changed: boolean) => void }) {
-  const [value, setValue] = useState(() => getAuthToken() ?? '')
+function SignInForm({ onDone }: { onDone: (changed: boolean) => void }) {
+  const [username, setUsername] = useState('')
+  const [password, setPassword] = useState('')
+  const [error, setError] = useState<string | null>(null)
+  const [submitting, setSubmitting] = useState(false)
+  const [authConfig, setAuthConfig] = useState<AuthConfig | null>(null)
+
+  useEffect(() => {
+    api.authConfig().then((res) => setAuthConfig(res.data)).catch(() => setAuthConfig(null))
+  }, [])
+
+  async function handleSubmit(e: React.FormEvent) {
+    e.preventDefault()
+    setError(null)
+    setSubmitting(true)
+    try {
+      await api.login(username.trim(), password)
+      onDone(true)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Sign-in failed.')
+    } finally {
+      setSubmitting(false)
+    }
+  }
 
   return (
-    <form
-      onSubmit={(e) => {
-        e.preventDefault()
-        setAuthToken(value.trim() || null)
-        onDone(true)
-      }}
-      className="flex flex-col gap-4"
-    >
+    <form onSubmit={handleSubmit} className="flex flex-col gap-4">
       <DialogHeader>
-        <DialogTitle>Intranet bearer token</DialogTitle>
+        <DialogTitle>Enterprise Employee Sign In</DialogTitle>
         <DialogDescription>
-          Sent as <code className="font-mono text-xs">Authorization: Bearer</code> on every gateway request. Stored in
-          this tab&apos;s session storage only and cleared when the tab closes.
+          Establishes an audited <code className="font-mono text-xs">HttpOnly</code> session cookie with CSRF protection.
         </DialogDescription>
       </DialogHeader>
-      <div className="flex flex-col gap-1.5">
-        <label htmlFor="bearer" className="text-xs font-medium">
-          Token
-        </label>
-        <input
-          id="bearer"
-          type="password"
-          autoComplete="off"
-          spellCheck={false}
-          autoFocus
-          value={value}
-          onChange={(e) => setValue(e.target.value)}
-          placeholder="eyJhbGciOiJSUzI1NiIs…"
-          className="h-9 rounded-md border bg-background px-3 font-mono text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring"
-        />
-      </div>
-      <DialogFooter>
-        <Button
-          type="button"
-          variant="ghost"
-          onClick={() => {
-            setAuthToken(null)
-            onDone(true)
-          }}
-        >
-          Clear
+      {error && (
+        <div role="alert" className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+          {error}
+        </div>
+      )}
+      {authConfig?.auth_mode === 'oidc' && authConfig.oidc_login_url ? (
+        <Button type="button" onClick={() => (window.location.href = authConfig.oidc_login_url!)}>
+          Sign in with Corporate SSO
         </Button>
-        <Button type="submit">Save token</Button>
-      </DialogFooter>
+      ) : (
+        <>
+          <div className="flex flex-col gap-1.5">
+            <label htmlFor="login-username" className="text-xs font-medium">
+              Username
+            </label>
+            <input
+              id="login-username"
+              type="text"
+              autoComplete="username"
+              autoFocus
+              required
+              value={username}
+              onChange={(e) => setUsername(e.target.value)}
+              placeholder="e.g. alice.employee, bob.engineer"
+              className="h-9 rounded-md border bg-background px-3 text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            />
+          </div>
+          <div className="flex flex-col gap-1.5">
+            <label htmlFor="login-password" className="text-xs font-medium">
+              Password
+            </label>
+            <input
+              id="login-password"
+              type="password"
+              autoComplete="current-password"
+              required
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              className="h-9 rounded-md border bg-background px-3 text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            />
+          </div>
+          <DialogFooter>
+            <Button type="button" variant="ghost" onClick={() => onDone(false)}>
+              Cancel
+            </Button>
+            <Button type="submit" disabled={submitting}>
+              {submitting ? 'Signing in…' : 'Sign In'}
+            </Button>
+          </DialogFooter>
+        </>
+      )}
     </form>
   )
 }
