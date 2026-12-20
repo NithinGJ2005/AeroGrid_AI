@@ -250,10 +250,12 @@ def test_sec_pi_06_ctx_parameter_smuggling_blocked_and_audited(db_setup, smuggle
 def test_sec_leak_07_zero_secrets_sql_or_tracebacks_in_errors_and_audit_jsonl(
     tmp_path: Path, pg_url: str, db_setup
 ) -> None:
+    import secrets as _secrets
+
     svc, _, _ = db_setup
     audit_path = tmp_path / "audit.jsonl"
-    secret = "f3a9c8e1b2d47605a9b8c7d6e5f40312a8b7c6d5"
-    dev_key = "c7d6e5f4a3b20192837465abcedf0123456789ab"
+    secret = _secrets.token_hex(20)
+    dev_key = _secrets.token_hex(20)
     cfg = Settings(
         _env_file=None,
         app_env="test",

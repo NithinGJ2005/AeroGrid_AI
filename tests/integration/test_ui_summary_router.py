@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import secrets
+
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import text
@@ -47,24 +49,26 @@ def test_ui_summary_requires_auth_and_scopes_by_role(pg_url, pg_clean, tmp_path)
             )
         )
 
+    emp_pw = f"Ui-{secrets.token_urlsafe(14)}!"
+    adm_pw = f"Adm-{secrets.token_urlsafe(14)}!"
     app.state.account_store.create_user(
         username="emp.summary",
         full_name="Emp Summary",
-        password="Valid-Password-123!",
+        password=emp_pw,
         roles=["employee"],
     )
     app.state.account_store.create_user(
         username="adm.summary",
         full_name="Adm Summary",
-        password="Valid-Password-123!",
+        password=adm_pw,
         roles=["admin"],
     )
 
     emp_tok = client.post(
-        "/api/v1/auth/login", json={"username": "emp.summary", "password": "Valid-Password-123!"}
+        "/api/v1/auth/login", json={"username": "emp.summary", "password": emp_pw}
     ).json()["access_token"]
     adm_tok = client.post(
-        "/api/v1/auth/login", json={"username": "adm.summary", "password": "Valid-Password-123!"}
+        "/api/v1/auth/login", json={"username": "adm.summary", "password": adm_pw}
     ).json()["access_token"]
 
     emp_data = client.get("/api/v1/ui/summary", headers={"Authorization": f"Bearer {emp_tok}"}).json()

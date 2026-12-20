@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import secrets
 import subprocess
 import sys
 from pathlib import Path
@@ -13,6 +14,11 @@ from sqlalchemy import Engine, text
 from app.db.pool import create_postgres_sync_engine
 
 REPO_ROOT = Path(__file__).resolve().parent
+
+
+def make_test_credential(prefix: str = "ephemeral", nbytes: int = 18) -> str:
+    """Generate a non-static runtime test credential without embedding a literal secret."""
+    return f"{prefix}-{secrets.token_urlsafe(nbytes)}"
 
 
 class DeterministicHashEmbedder:
