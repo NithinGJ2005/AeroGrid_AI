@@ -1,7 +1,8 @@
-"""PostgreSQL-native incremental document ingestion queue (FOR UPDATE SKIP LOCKED).
+"""PostgreSQL-native incremental document ingestion queue (FOR UPDATE SKIP LOCKED + leases).
 
 Eliminates external message brokers (Celery/RabbitMQ/Redis Streams) by keeping job
-coordination inside PostgreSQL with transactional consistency, idempotency, and retry tracking.
+coordination inside PostgreSQL with transactional consistency, idempotency,
+crash-safe lease reclamation, and retry tracking.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ class IngestionJob:
     file_sha256: str
     acl_sha256: str
     attempts: int
+    worker_id: str | None = None
 
 
 class IngestionJobQueue:
@@ -63,8 +65,9 @@ class IngestionJobQueue:
             ).fetchone()
             return int(row[0]) if row is not None else None
 
-    def claim_next(self) -> IngestionJob | None:
-        """Atomically claim the oldest queued job without blocking concurrent workers."""
+    def claim_next(self, worker_id: str = "worker-default", lease_seconds: int = 120) -> IngestionJob | None:
+        """Atomically claim the oldest queued job or reclaim an expired running lease."""
+        bounded_lease = max(10, min(int(lease_seconds), 3600))
         with self._engine.begin() as conn:
             row = conn.execute(
                 text(
@@ -72,21 +75,32 @@ class IngestionJobQueue:
                     WITH next_job AS (
                         SELECT job_id
                         FROM ingestion_jobs
-                        WHERE status = 'queued'
+                        WHERE (
+                            status = 'queued'
+                            OR (
+                                status = 'running'
+                                AND lease_expires_at IS NOT NULL
+                                AND lease_expires_at < NOW()
+                                AND attempts < max_attempts
+                            )
+                        )
                         ORDER BY created_at ASC, job_id ASC
                         FOR UPDATE SKIP LOCKED
                         LIMIT 1
                     )
                     UPDATE ingestion_jobs j
                     SET status = 'running',
+                        worker_id = :worker_id,
+                        lease_expires_at = NOW() + make_interval(secs => :lease_secs),
                         attempts = j.attempts + 1,
                         updated_at = NOW()
                     FROM next_job
                     WHERE j.job_id = next_job.job_id
                     RETURNING j.job_id, j.doc_id, j.operation, j.source_uri,
-                              j.file_sha256, j.acl_sha256, j.attempts
+                              j.file_sha256, j.acl_sha256, j.attempts, j.worker_id
                     """
-                )
+                ),
+                {"worker_id": worker_id, "lease_secs": bounded_lease},
             ).mappings().first()
             if row is None:
                 return None
@@ -98,15 +112,42 @@ class IngestionJobQueue:
                 file_sha256=str(row["file_sha256"]),
                 acl_sha256=str(row["acl_sha256"]),
                 attempts=int(row["attempts"]),
+                worker_id=str(row["worker_id"]) if row.get("worker_id") else None,
             )
 
+    def heartbeat(self, job_id: int, worker_id: str, lease_seconds: int = 120) -> bool:
+        """Extend the lease for an actively running job owned by worker_id."""
+        bounded_lease = max(10, min(int(lease_seconds), 3600))
+        with self._engine.begin() as conn:
+            result = conn.execute(
+                text(
+                    """
+                    UPDATE ingestion_jobs
+                    SET lease_expires_at = NOW() + make_interval(secs => :lease_secs),
+                        updated_at = NOW()
+                    WHERE job_id = :id
+                      AND status = 'running'
+                      AND worker_id = :worker_id
+                    """
+                ),
+                {"id": job_id, "worker_id": worker_id, "lease_secs": bounded_lease},
+            )
+            return result.rowcount == 1
+
     def complete(self, job_id: int) -> None:
-        """Mark job completed and bump the RAG cache epoch immediately after commit."""
+        """Mark job completed, clear lease fields, and bump RAG cache epoch post-commit."""
         with self._engine.begin() as conn:
             conn.execute(
                 text(
-                    "UPDATE ingestion_jobs SET status = 'completed', error = NULL, updated_at = NOW() "
-                    "WHERE job_id = :id"
+                    """
+                    UPDATE ingestion_jobs
+                    SET status = 'completed',
+                        error = NULL,
+                        worker_id = NULL,
+                        lease_expires_at = NULL,
+                        updated_at = NOW()
+                    WHERE job_id = :id
+                    """
                 ),
                 {"id": job_id},
             )
@@ -114,13 +155,20 @@ class IngestionJobQueue:
             self._cache.bump_epoch("rag")
 
     def fail(self, job_id: int, error_message: str, requeue: bool = False) -> None:
-        """Record failure and optionally requeue for retry."""
+        """Record failure, clear lease fields, and optionally requeue for retry."""
         next_status = "queued" if requeue else "failed"
         with self._engine.begin() as conn:
             conn.execute(
                 text(
-                    "UPDATE ingestion_jobs SET status = :status, error = :err, updated_at = NOW() "
-                    "WHERE job_id = :id"
+                    """
+                    UPDATE ingestion_jobs
+                    SET status = :status,
+                        error = :err,
+                        worker_id = NULL,
+                        lease_expires_at = NULL,
+                        updated_at = NOW()
+                    WHERE job_id = :id
+                    """
                 ),
                 {"id": job_id, "status": next_status, "err": error_message[:1000]},
             )
