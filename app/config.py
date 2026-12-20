@@ -59,12 +59,6 @@ def _read_secret_file(path: Path | None) -> str | None:
     return path.read_text(encoding="utf-8").strip()
 
 
-def _default_dev_demo_accounts() -> list[dict[str, Any]]:
-    from app.auth.accounts import get_default_dev_demo_accounts
-
-    return get_default_dev_demo_accounts()
-
-
 class Settings(BaseSettings):
     """Settings loaded only from environment variables or an explicitly supplied env file."""
 
@@ -136,10 +130,7 @@ class Settings(BaseSettings):
     conversation_history_char_budget: int = Field(default=6000, ge=500, le=32000)
     conversation_retention_days: int = Field(default=30, ge=1, le=3650)
     anyio_thread_limiter: int = Field(default=60, ge=10, le=1000, description="AnyIO thread pool limiter per process (default 60)")
-    dev_demo_accounts: list[dict[str, Any]] = Field(
-        default_factory=_default_dev_demo_accounts,
-        description="Explicit development-only demo accounts. Strictly purged in production.",
-    )
+    dev_demo_accounts: list[dict[str, Any]] = []
 
     @field_validator("audit_log_path", "rag_embedding_model_dir", "secret_key_file", mode="before")
     @classmethod
