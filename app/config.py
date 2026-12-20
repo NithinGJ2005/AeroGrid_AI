@@ -250,8 +250,29 @@ class Settings(BaseSettings):
                 raise ValueError("LLM_BASE_URL host must be listed in LLM_ALLOWED_HOSTS")
         if not self.llm_internal_only:
             raise ValueError("LLM_INTERNAL_ONLY must remain true")
-        if self.llm_admission_backend == "redis" and not self.redis_url:
-            raise ValueError("REDIS_URL is required when LLM_ADMISSION_BACKEND is redis")
+        if self.llm_admission_backend == "redis" and not (self.redis_state_url or self.redis_url):
+            raise ValueError("REDIS_STATE_URL (or REDIS_URL) is required when LLM_ADMISSION_BACKEND is redis")
+        if self.redis_state_url and self.redis_cache_url:
+            st = urlsplit(self.redis_state_url)
+            ca = urlsplit(self.redis_cache_url)
+            st_key = (st.hostname or "", st.port or 6379, st.path or "/0")
+            ca_key = (ca.hostname or "", ca.port or 6379, ca.path or "/0")
+            if st_key == ca_key:
+                raise ValueError(
+                    "REDIS_STATE_URL and REDIS_CACHE_URL must target distinct endpoints "
+                    "(never co-locate noeviction leases with LRU caches)"
+                )
+        if self.app_env is Environment.PRODUCTION:
+            for env_name, raw_url in (
+                ("REDIS_STATE_URL", self.redis_state_url),
+                ("REDIS_CACHE_URL", self.redis_cache_url),
+            ):
+                if raw_url:
+                    parsed = urlsplit(raw_url)
+                    if not parsed.password:
+                        raise ValueError(f"{env_name} must include a password in production")
+                    if parsed.username == "default":
+                        raise ValueError(f"{env_name} must not authenticate as the 'default' user in production")
         if self.llm_admission_backend == "postgres" and not self.database_url:
             raise ValueError("DATABASE_URL is required when LLM_ADMISSION_BACKEND is postgres")
         if self.llm_admission_backend == "local" and self.web_concurrency > self.llm_max_concurrent_generations:

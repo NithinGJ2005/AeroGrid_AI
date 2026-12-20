@@ -363,7 +363,9 @@ class HybridDocumentStore:
         cache_max_size: int = 256,
         pool_size: int = 10,
         max_overflow: int = 20,
+        cache_coordinator: Any = None,
     ) -> None:
+        self._cache_coordinator = cache_coordinator
         if engine is not None:
             self._engine = engine
             self._owns_engine = False
@@ -553,6 +555,8 @@ class HybridDocumentStore:
                     conn.execute(text("DELETE FROM documents WHERE doc_id = :id"), {"id": stale_id})
 
         self._generation += 1
+        if self._cache_coordinator is not None and hasattr(self._cache_coordinator, "bump_epoch"):
+            self._cache_coordinator.bump_epoch("rag")
         self._cache.clear()
         return {
             "indexed_documents": indexed,
@@ -658,9 +662,16 @@ class HybridDocumentStore:
         dept = identity.department or ""
         clearance = resolve_clearance_level(frozenset(roles), getattr(identity, "clearance_level", None))
         cache_key = (self._generation, mode, norm_q, roles, dept, clearance, bounded_k)
-        cached = self._cache.get(cache_key)
-        if cached is not None:
-            return list(cached)
+        if self._cache_coordinator is not None:
+            raw_cached = self._cache_coordinator.get_rag_results(
+                mode, bounded_k, roles, clearance, dept or None, ("admin" in roles), norm_q
+            )
+            if raw_cached is not None:
+                return [HybridSearchHit(**item) for item in raw_cached]
+        else:
+            cached = self._cache.get(cache_key)
+            if cached is not None:
+                return list(cached)
 
         built = self._build_query_params(query, identity, bounded_k, cand_k, mode)
         if built is None:
@@ -716,7 +727,33 @@ class HybridDocumentStore:
             if cid in row_by_id
         ]
         hits = self._diversify_rows(ordered_rows, bounded_k, max_chunks_per_doc)
-        self._cache.set(cache_key, hits)
+        if self._cache_coordinator is not None:
+            self._cache_coordinator.set_rag_results(
+                mode,
+                bounded_k,
+                roles,
+                clearance,
+                dept or None,
+                ("admin" in roles),
+                norm_q,
+                [
+                    {
+                        "chunk_id": h.chunk_id,
+                        "doc_id": h.doc_id,
+                        "rel_path": h.rel_path,
+                        "title": h.title,
+                        "section_path": h.section_path,
+                        "page_number": h.page_number,
+                        "content": h.content,
+                        "score": h.score,
+                        "min_clearance_level": h.min_clearance_level,
+                        "department_code": h.department_code,
+                    }
+                    for h in hits
+                ],
+            )
+        else:
+            self._cache.set(cache_key, hits)
         return list(hits)
 
     async def search_async(
@@ -745,9 +782,16 @@ class HybridDocumentStore:
         dept = identity.department or ""
         clearance = resolve_clearance_level(frozenset(roles), getattr(identity, "clearance_level", None))
         cache_key = (self._generation, mode, norm_q, roles, dept, clearance, bounded_k)
-        cached = self._cache.get(cache_key)
-        if cached is not None:
-            return list(cached)
+        if self._cache_coordinator is not None:
+            raw_cached = self._cache_coordinator.get_rag_results(
+                mode, bounded_k, roles, clearance, dept or None, ("admin" in roles), norm_q
+            )
+            if raw_cached is not None:
+                return [HybridSearchHit(**item) for item in raw_cached]
+        else:
+            cached = self._cache.get(cache_key)
+            if cached is not None:
+                return list(cached)
 
         built = self._build_query_params(query, identity, bounded_k, cand_k, mode)
         if built is None:
@@ -798,7 +842,33 @@ class HybridDocumentStore:
             if cid in row_by_id
         ]
         hits = self._diversify_rows(ordered_rows, bounded_k, max_chunks_per_doc)
-        self._cache.set(cache_key, hits)
+        if self._cache_coordinator is not None:
+            self._cache_coordinator.set_rag_results(
+                mode,
+                bounded_k,
+                roles,
+                clearance,
+                dept or None,
+                ("admin" in roles),
+                norm_q,
+                [
+                    {
+                        "chunk_id": h.chunk_id,
+                        "doc_id": h.doc_id,
+                        "rel_path": h.rel_path,
+                        "title": h.title,
+                        "section_path": h.section_path,
+                        "page_number": h.page_number,
+                        "content": h.content,
+                        "score": h.score,
+                        "min_clearance_level": h.min_clearance_level,
+                        "department_code": h.department_code,
+                    }
+                    for h in hits
+                ],
+            )
+        else:
+            self._cache.set(cache_key, hits)
         return list(hits)
 
     def search_documents(

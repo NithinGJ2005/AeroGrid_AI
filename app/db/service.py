@@ -13,7 +13,8 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from app.audit import AuditSink, new_event
 from app.auth.service import Identity
-from app.cache import BoundedTTLCache
+from app.cache import BoundedTTLCache, CacheCoordinator
+from app.metrics import record_cache_outcome
 from app.db.catalog import QueryDefinition
 from app.db.pool import create_postgres_async_engine, create_postgres_sync_engine
 
@@ -125,6 +126,7 @@ class DatabaseQueryService:
         cache_ttl_seconds: float = 15.0,
         cache_max_size: int = 128,
         async_engine: AsyncEngine | None = None,
+        cache_coordinator: CacheCoordinator | None = None,
     ) -> None:
         validate_catalog_static_safety(catalog)
         self._engine = engine
@@ -133,6 +135,7 @@ class DatabaseQueryService:
         self._audit_sink = audit_sink
         self._max_result_rows = max_result_rows
         self._timeout_seconds = timeout_seconds
+        self._cache_coordinator = cache_coordinator
         self._cache: BoundedTTLCache[tuple[str, str, str], QueryResult] = BoundedTTLCache(
             max_size=cache_max_size,
             ttl_seconds=cache_ttl_seconds,
@@ -193,11 +196,69 @@ class DatabaseQueryService:
             "rls_roles": ",".join(sorted(identity.roles)),
         }
 
+    def _can_cache(self, definition: QueryDefinition) -> bool:
+        return bool(definition.cacheable and not definition.identifier.startswith("my."))
+
+    def _get_cached_result(
+        self,
+        definition: QueryDefinition,
+        user_parameters: dict[str, Any],
+        identity: Identity,
+        cache_key: tuple[str, str, str],
+    ) -> QueryResult | None:
+        if not self._can_cache(definition):
+            return None
+        if self._cache_coordinator is not None:
+            payload = self._cache_coordinator.get_sql_results(
+                query_id=definition.identifier,
+                roles=identity.roles,
+                clearance_level=identity.clearance_level or 1,
+                department_code=identity.department,
+                is_admin=("admin" in identity.roles),
+                params=user_parameters,
+            )
+            if payload is not None:
+                record_cache_outcome("sql", "hit")
+                return QueryResult(**payload)
+            record_cache_outcome("sql", "miss")
+            return None
+        hit = self._cache.get(cache_key)
+        record_cache_outcome("sql", "hit" if hit is not None else "miss")
+        return hit
+
+    def _store_cached_result(
+        self,
+        definition: QueryDefinition,
+        user_parameters: dict[str, Any],
+        identity: Identity,
+        cache_key: tuple[str, str, str],
+        query_result: QueryResult,
+    ) -> None:
+        if not self._can_cache(definition):
+            return
+        if self._cache_coordinator is not None:
+            self._cache_coordinator.set_sql_results(
+                query_id=definition.identifier,
+                roles=identity.roles,
+                clearance_level=identity.clearance_level or 1,
+                department_code=identity.department,
+                is_admin=("admin" in identity.roles),
+                params=user_parameters,
+                payload={
+                    "query_id": query_result.query_id,
+                    "columns": query_result.columns,
+                    "rows": query_result.rows,
+                    "truncated": query_result.truncated,
+                },
+            )
+            return
+        self._cache.set(cache_key, query_result)
+
     def execute(self, query_id: str, raw_parameters: dict[str, Any], identity: Identity, request_id: str) -> QueryResult:
         definition, user_parameters, context_parameters, cache_key = self._prepare(
             query_id, raw_parameters, identity, request_id
         )
-        cached = self._cache.get(cache_key)
+        cached = self._get_cached_result(definition, user_parameters, identity, cache_key)
         if cached is not None:
             self._audit_sink.record(new_event("database_query", "allowed", request_id, identity.subject, query_id))
             return cached
@@ -229,7 +290,7 @@ class DatabaseQueryService:
         rows = [dict(row) for row in mappings[: self._max_result_rows]]
         columns = list(rows[0].keys()) if rows else list(result.keys())
         query_result = QueryResult(query_id=query_id, columns=columns, rows=rows, truncated=truncated)
-        self._cache.set(cache_key, query_result)
+        self._store_cached_result(definition, user_parameters, identity, cache_key, query_result)
         self._audit_sink.record(new_event("database_query", "allowed", request_id, identity.subject, query_id))
         return query_result
 
@@ -248,7 +309,7 @@ class DatabaseQueryService:
         definition, user_parameters, context_parameters, cache_key = self._prepare(
             query_id, raw_parameters, identity, request_id
         )
-        cached = self._cache.get(cache_key)
+        cached = self._get_cached_result(definition, user_parameters, identity, cache_key)
         if cached is not None:
             self._audit_sink.record(new_event("database_query", "allowed", request_id, identity.subject, query_id))
             return cached
@@ -280,6 +341,6 @@ class DatabaseQueryService:
         rows = [dict(row) for row in mappings[: self._max_result_rows]]
         columns = list(rows[0].keys()) if rows else list(result.keys())
         query_result = QueryResult(query_id=query_id, columns=columns, rows=rows, truncated=truncated)
-        self._cache.set(cache_key, query_result)
+        self._store_cached_result(definition, user_parameters, identity, cache_key, query_result)
         self._audit_sink.record(new_event("database_query", "allowed", request_id, identity.subject, query_id))
         return query_result

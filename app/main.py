@@ -395,6 +395,7 @@ def create_app(
                 audit_sink=audit_sink,
                 max_result_rows=settings.database_max_result_rows,
                 timeout_seconds=settings.database_query_timeout_seconds,
+                cache_coordinator=app.state.cache_coordinator,
             )
             if settings.db_catalog == "enterprise" and hasattr(app.state.authenticator, "_department_lookup"):
                 from sqlalchemy import text as sa_text

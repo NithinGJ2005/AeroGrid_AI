@@ -62,11 +62,14 @@ class QueryDefinition:
     parameter_model: Type[BaseModel]
     required_permission: str = "database:read"
     context_parameters: frozenset[str] = frozenset()
+    cacheable: bool = False
 
     def __post_init__(self) -> None:
         # Catalog entries are code-reviewed, static, and strictly read-only.
         if not self.statement.lstrip().lower().startswith("select"):
             raise ValueError(f"Query {self.identifier} is not a SELECT statement")
+        if self.cacheable and self.identifier.startswith("my."):
+            raise ValueError(f"Personal query {self.identifier!r} must never be marked cacheable")
 
 
 # Synthetic example only (PostgreSQL table employee_directory).
@@ -186,6 +189,7 @@ ENTERPRISE_QUERY_CATALOG: dict[str, QueryDefinition] = {
         """,
         parameter_model=ServiceCatalogParameters,
         required_permission="engineering:read",
+        cacheable=True,
     ),
     "hr.department_leave_summary": QueryDefinition(
         identifier="hr.department_leave_summary",
@@ -203,6 +207,7 @@ ENTERPRISE_QUERY_CATALOG: dict[str, QueryDefinition] = {
         """,
         parameter_model=DepartmentLeaveSummaryParameters,
         required_permission="hr:read",
+        cacheable=True,
     ),
     "finance.budget_approvals": QueryDefinition(
         identifier="finance.budget_approvals",
@@ -218,6 +223,7 @@ ENTERPRISE_QUERY_CATALOG: dict[str, QueryDefinition] = {
         """,
         parameter_model=BudgetApprovalsParameters,
         required_permission="admin:diagnostics",
+        cacheable=True,
     ),
     "finance.department_budget_utilization": QueryDefinition(
         identifier="finance.department_budget_utilization",
@@ -233,5 +239,6 @@ ENTERPRISE_QUERY_CATALOG: dict[str, QueryDefinition] = {
         """,
         parameter_model=EmptyParameters,
         required_permission="admin:diagnostics",
+        cacheable=True,
     ),
 }
