@@ -1,0 +1,19 @@
+id: example.open_tickets_by_dept
+datasource: internal_pg_replica
+description: "List open IT tickets for the signed-in employee's department."
+required_roles: ["employee", "engineer", "hr", "analyst", "admin"]
+min_clearance: 1
+cacheable: false
+policy:
+  default_limit: 25
+  max_limit: 100
+  timeout_ms: 4000
+identity_bindings:
+  ctx_department: "identity.department"
+sql: |
+  SELECT ticket_key, priority, status, summary, updated_at
+  FROM it_tickets
+  WHERE department_code = :ctx_department
+    AND status IN ('open', 'in_progress')
+  ORDER BY updated_at DESC
+  LIMIT :_limit
