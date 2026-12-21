@@ -1,5 +1,4 @@
-pmOnFail: ignore
-
-minimumReleaseAgeExclude:
-  - '@next/*'
-  - next
+overrides:
+  browserslist: ">=4.28.7"
+  source-map-js: ">=1.2.2"
+  nanoid: ">=3.3.18"
