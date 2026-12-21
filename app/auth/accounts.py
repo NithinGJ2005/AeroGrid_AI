@@ -529,12 +529,15 @@ def verify_change_approval(
             except Exception as client_err:
                 raise ValueError(f"ITSM verification failed: {client_err}") from client_err
         else:
+            itsm_base = resolved_itsm_url.rstrip("/")
+            if not itsm_base.startswith(("http://", "https://")):
+                raise ValueError("ITSM URL must use http:// or https://")
             req = urllib.request.Request(
-                f"{resolved_itsm_url.rstrip('/')}/api/v1/changes/{clean_ticket}",
+                f"{itsm_base}/api/v1/changes/{clean_ticket}",
                 headers={"Authorization": f"Bearer {resolved_itsm_token}", "Accept": "application/json"},
             )
             try:
-                with urllib.request.urlopen(req, timeout=5) as resp:
+                with urllib.request.urlopen(req, timeout=5) as resp:  # nosec B310 - scheme validated above
                     resp_data = resp.read().decode("utf-8")
                     try:
                         itsm_record = json.loads(resp_data)

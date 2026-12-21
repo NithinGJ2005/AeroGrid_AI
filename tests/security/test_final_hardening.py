@@ -121,7 +121,12 @@ def test_production_removes_demo_shortcuts_and_credentials(pg_url: str, pg_clean
 
 def test_development_mode_exposes_demo_config(pg_url: str, pg_clean):
     """Verify development mode cleanly exposes quick sign-in config when enabled."""
-    dev_cfg = make_settings(database_url=pg_url)
+    import app.auth.accounts as accounts_mod
+
+    dev_cfg = make_settings(
+        database_url=pg_url,
+        dev_demo_accounts=accounts_mod.get_default_dev_demo_accounts(),
+    )
     app = create_app(dev_cfg)
     app.state.account_store.seed_default_accounts()
     _seed_sample_directory(pg_clean)

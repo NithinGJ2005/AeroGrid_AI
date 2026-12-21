@@ -52,7 +52,9 @@ def anyio_backend():
 
 @pytest.fixture(autouse=True)
 def _test_only_demo_account_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Populate dev demo account passwords strictly inside pytest (never in app code)."""
+    """Populate legacy test demo accounts strictly inside pytest (never in app code)."""
+    import app.auth.accounts as accounts_mod
+
     test_defaults = {
         "DEV_DEMO_PASSWORD_ALICE": "EngineeringLead2026!",  # pragma: allowlist secret
         "DEV_DEMO_PASSWORD_DAVID": "HRPartner2026!",  # pragma: allowlist secret
@@ -62,6 +64,17 @@ def _test_only_demo_account_env(monkeypatch: pytest.MonkeyPatch) -> None:
     }
     for key, value in test_defaults.items():
         monkeypatch.setenv(key, value)
+
+    def _legacy_test_demo_accounts() -> list[dict[str, object]]:
+        return [
+            {"username": "alice.chen", "label": "Alice Chen (Engineer)", "roles": ["engineer"], "full_name": "Alice Chen", "password": os.environ["DEV_DEMO_PASSWORD_ALICE"]},
+            {"username": "david.miller", "label": "David Miller (HR)", "roles": ["hr"], "full_name": "David Miller", "password": os.environ["DEV_DEMO_PASSWORD_DAVID"]},
+            {"username": "bob.smith", "label": "Bob Smith (Employee)", "roles": ["employee"], "full_name": "Bob Smith", "password": os.environ["DEV_DEMO_PASSWORD_BOB"]},
+            {"username": "emma.watson", "label": "Emma Watson (Analyst)", "roles": ["analyst"], "full_name": "Emma Watson", "password": os.environ["DEV_DEMO_PASSWORD_EMMA"]},
+            {"username": "admin.system", "label": "Admin (Security)", "roles": ["admin"], "full_name": "Security Administrator", "password": os.environ["DEV_DEMO_ADMIN_PASSWORD"]},
+        ]
+
+    monkeypatch.setattr(accounts_mod, "get_default_dev_demo_accounts", _legacy_test_demo_accounts)
 
 
 @pytest.fixture(scope="session")

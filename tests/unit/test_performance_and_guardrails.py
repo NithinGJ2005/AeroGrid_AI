@@ -88,6 +88,7 @@ def test_database_service_cache_respects_rbac_before_hit(pg_clean):
             statement="SELECT employee_id, display_name FROM employee_directory WHERE department = :department",
             parameter_model=DeptParams,
             required_permission="hr:read",
+            cacheable=True,
         )
     }
     svc = DatabaseQueryService(pg_clean, catalog, audit_sink, max_result_rows=10, timeout_seconds=5)

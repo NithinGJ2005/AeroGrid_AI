@@ -29,13 +29,13 @@ def route(app, path):
     return next(item.endpoint for item in app.routes if item.path == path)
 
 
-def request(request_id: str):
-    return SimpleNamespace(state=SimpleNamespace(request_id=request_id))
+def request(request_id: str, app=None):
+    return SimpleNamespace(state=SimpleNamespace(request_id=request_id), app=app)
 
 
 def test_liveness_includes_request_id(pg_url: str):
     app = create_app(make_settings(pg_url))
-    response = complete(route(app, "/health/live")(request("request-123")))
+    response = complete(route(app, "/health/live")(request("request-123", app)))
     assert response.status == "alive"
     assert response.request_id == "request-123"
 
@@ -43,7 +43,7 @@ def test_liveness_includes_request_id(pg_url: str):
 def test_readiness_when_started(pg_url: str):
     app = create_app(make_settings(pg_url))
     app.state.ready = True
-    response = complete(route(app, "/health/ready")(request("request-123")))
+    response = complete(route(app, "/health/ready")(request("request-123", app)))
     assert response.status == "ready"
 
 
