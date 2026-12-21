@@ -33,6 +33,7 @@ from app.db.service import (
 from app.documents.service import DocumentIndexer
 from app.llm.service import InferenceOverloaded, InferenceUnavailable, LocalLLMClient
 from app.logging_config import configure_logging
+from app.routers.admin_ingestion import router as admin_ingestion_router
 from app.routers.health import router as health_router
 from app.routers.ui_summary import router as ui_summary_router
 from app.orchestration.mcp import (
@@ -546,6 +547,7 @@ def create_app(
 
     app.include_router(health_router)
     app.include_router(ui_summary_router)
+    app.include_router(admin_ingestion_router)
 
     @app.get("/api/v1/auth/config", tags=["authentication"])
     async def auth_config_endpoint():
