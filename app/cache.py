@@ -129,8 +129,12 @@ class CacheCoordinator:
         clearance_level: int,
         department_code: str | None,
         is_admin: bool = False,
+        principal_version: int = 1,
     ) -> tuple[str, str, int]:
-        canonical_roles = ",".join(sorted(set(roles))) + f"|admin={int(bool(is_admin))}"
+        canonical_roles = (
+            ",".join(sorted(set(roles)))
+            + f"|admin={int(bool(is_admin))}|pv={int(principal_version)}"
+        )
         roles_h16 = _sha256_hex(canonical_roles, length=16)
         dept_h8 = _sha256_hex(department_code or "__NONE__", length=8)
         return roles_h16, dept_h8, int(clearance_level)
@@ -212,8 +216,11 @@ class CacheCoordinator:
         department_code: str | None,
         is_admin: bool,
         query_text: str,
+        principal_version: int = 1,
     ) -> str:
-        roles_h16, dept_h8, clr = self.principal_key_parts(roles, clearance_level, department_code, is_admin)
+        roles_h16, dept_h8, clr = self.principal_key_parts(
+            roles, clearance_level, department_code, is_admin, principal_version
+        )
         q_sha = _sha256_hex(query_text.strip(), length=64)
         return f"ag:v1:rag:{epoch}:{mode}:{top_k}:c{clr}:d{dept_h8}:r{roles_h16}:{q_sha}"
 
@@ -226,13 +233,16 @@ class CacheCoordinator:
         department_code: str | None,
         is_admin: bool,
         query_text: str,
+        principal_version: int = 1,
     ) -> list[dict[str, Any]] | None:
         if self._cache is None or self._cache_cb.is_open():
             return None
         epoch = self._read_epoch("rag")
         if epoch is None:
             return None
-        key = self.build_rag_key(epoch, mode, top_k, roles, clearance_level, department_code, is_admin, query_text)
+        key = self.build_rag_key(
+            epoch, mode, top_k, roles, clearance_level, department_code, is_admin, query_text, principal_version
+        )
         try:
             raw = self._cache.get(key)
             self._cache_cb.record_success()
@@ -253,13 +263,16 @@ class CacheCoordinator:
         is_admin: bool,
         query_text: str,
         payload: list[dict[str, Any]],
+        principal_version: int = 1,
     ) -> None:
         if self._cache is None or self._cache_cb.is_open():
             return
         epoch = self._read_epoch("rag")
         if epoch is None:
             return
-        key = self.build_rag_key(epoch, mode, top_k, roles, clearance_level, department_code, is_admin, query_text)
+        key = self.build_rag_key(
+            epoch, mode, top_k, roles, clearance_level, department_code, is_admin, query_text, principal_version
+        )
         try:
             self._cache.setex(key, self._rag_ttl, json.dumps(payload, separators=(",", ":")))
             self._cache_cb.record_success()

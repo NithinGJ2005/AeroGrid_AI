@@ -119,6 +119,29 @@ services:
     tmpfs:
       - /tmp
 
+  keycloak:
+    profiles: ["sso"]
+    image: quay.io/keycloak/keycloak:26.8.3
+    container_name: intranet-keycloak
+    restart: unless-stopped
+    command: ["start", "--import-realm"]
+    environment:
+      - KC_DB=postgres
+      - KC_DB_URL=jdbc:postgresql://postgres:5432/${POSTGRES_DB:-aerogrid}
+      - KC_DB_USERNAME=${POSTGRES_USER:-aerogrid}
+      - KC_DB_PASSWORD=${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
+      - KC_HEALTH_ENABLED=true
+      - KC_PROXY_HEADERS=xforwarded
+    volumes:
+      - ./keycloak/realm-aerogrid.json:/opt/keycloak/data/import/realm-aerogrid.json:ro
+    networks:
+      - internal_app
+    depends_on:
+      postgres:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+
   frontend:
     profiles: ["frontend"]
     build:

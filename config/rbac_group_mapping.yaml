@@ -1,0 +1,22 @@
+# Declarative IdP group -> AeroGrid RBAC role, department, and clearance mapping.
+# Use immutable Keycloak full group paths or Entra ID Group Object GUIDs (never display names).
+default_role: "employee"
+default_clearance: 1
+
+group_mappings:
+  "/departments/engineering":
+    roles: ["engineer"]
+    department: "ENG"
+    clearance: 2
+  "/departments/hr":
+    roles: ["hr"]
+    department: "HR"
+    clearance: 3
+  "/departments/finance":
+    roles: ["analyst"]
+    department: "FIN"
+    clearance: 3
+  "/security/admins":
+    roles: ["admin"]
+    department: "SEC"
+    clearance: 4

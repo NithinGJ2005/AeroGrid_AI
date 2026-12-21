@@ -1,0 +1,38 @@
+{
+  "realm": "aerogrid",
+  "enabled": true,
+  "sslRequired": "external",
+  "registrationAllowed": false,
+  "loginWithEmailAllowed": true,
+  "clients": [
+    {
+      "clientId": "aerogrid-web",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "standardFlowEnabled": true,
+      "directAccessGrantsEnabled": false,
+      "attributes": {
+        "pkce.code.challenge.method": "S256",
+        "backchannel.logout.url": "https://intranet.company.internal/api/v1/auth/oidc/backchannel-logout",
+        "backchannel.logout.session.required": "true"
+      },
+      "redirectUris": [
+        "https://intranet.company.internal/api/v1/auth/oidc/callback"
+      ],
+      "protocolMappers": [
+        {
+          "name": "full-group-path",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-group-membership-mapper",
+          "config": {
+            "full.path": "true",
+            "id.token.claim": "true",
+            "access.token.claim": "true",
+            "claim.name": "groups"
+          }
+        }
+      ]
+    }
+  ]
+}
