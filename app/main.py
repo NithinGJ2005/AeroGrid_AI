@@ -312,7 +312,7 @@ def create_app(
             engine=db_pool.sync_engine,
             is_production=(settings.app_env is Environment.PRODUCTION),
             iterations=settings.password_hash_iterations,
-            demo_accounts=settings.dev_demo_accounts,
+            demo_accounts=settings.dev_demo_accounts or None,
         )
     else:
         raise ValueError("DATABASE_URL must be configured (or pass an explicit account_store).")
