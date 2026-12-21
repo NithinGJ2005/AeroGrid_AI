@@ -1,0 +1,58 @@
+groups:
+  - name: aerogrid_operational_alerts
+    rules:
+      - alert: ServiceDown
+        expr: up == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "AeroGrid target {{ $labels.instance }} is down"
+
+      - alert: BackupStale
+        expr: (time() - aerogrid_backup_success_timestamp) > 129600
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Nightly PostgreSQL backup is older than 36h"
+
+      - alert: RestoreDrillStale
+        expr: (time() - aerogrid_backup_restore_drill_success_timestamp) > 691200
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Weekly PostgreSQL restore drill is older than 8d"
+
+      - alert: IngestionDeadLetter
+        expr: aerogrid_ingestion_dead_letter_count > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Document ingestion job(s) entered failed/dead_letter state"
+
+      - alert: ConnectorSyncLag
+        expr: aerogrid_connector_sync_lag_seconds > 1800
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Connector sync lag exceeded 30 minutes"
+
+      - alert: AdmissionRejectionSpike
+        expr: rate(aerogrid_llm_admission_rejected_total[5m]) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "LLM admission rejection rate elevated over 5m"
+
+      - alert: HostDiskLow
+        expr: (node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"}) < 0.15
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Root disk free space below 15%"
