@@ -1,4 +1,17 @@
-# AeroGrid AI
+<div align="center">
+  <img src="app/static/logo.png" alt="AeroGrid AI logo" width="128" />
+  <h1>AeroGrid AI</h1>
+  <p><strong>Connected intelligence. Clear direction.</strong></p>
+  <p>
+    <a href="https://www.python.org/"><img alt="Python 3.11-3.13" src="https://img.shields.io/badge/Python-3.11--3.13-3776AB?style=for-the-badge&logo=python&logoColor=white"></a>
+    <a href="https://fastapi.tiangolo.com/"><img alt="FastAPI" src="https://img.shields.io/badge/API-FastAPI-009688?style=for-the-badge&logo=fastapi&logoColor=white"></a>
+    <a href="https://www.postgresql.org/"><img alt="PostgreSQL 16 + pgvector" src="https://img.shields.io/badge/PostgreSQL%2016-pgvector-4169E1?style=for-the-badge&logo=postgresql&logoColor=white"></a>
+    <a href="https://redis.io/"><img alt="Redis" src="https://img.shields.io/badge/Cache-Redis%207.4-DC382D?style=for-the-badge&logo=redis&logoColor=white"></a>
+    <a href="docs/ORCHESTRATION_MCP.md"><img alt="LangGraph" src="https://img.shields.io/badge/Orchestration-LangGraph-1C3C3C?style=for-the-badge"></a>
+    <a href="frontend/enterprise-intranet-ai-assistant1/package.json"><img alt="Next.js 16" src="https://img.shields.io/badge/UI-Next.js%2016-000000?style=for-the-badge&logo=nextdotjs&logoColor=white"></a>
+    <a href="docs/DEPLOYMENT.md"><img alt="Private deployment" src="https://img.shields.io/badge/Deployment-Private%20Network-17324D?style=for-the-badge&logo=docker&logoColor=white"></a>
+  </p>
+</div>
 
 A private, self-hosted enterprise intranet AI assistant built for strict access control, zero-dynamic-SQL safety, hybrid document retrieval, and air-gapped or private-VPC deployment.
 
